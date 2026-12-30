@@ -29,6 +29,8 @@ import {
   isUnavailableModel,
   MODEL_ALIASES,
   displayModelId,
+  DEFAULT_OUTPUT,
+  LEGACY_DEFAULT_OUTPUT,
 } from "../src/context.mjs"
 import { mergeModels } from "../src/hooks/config.mjs"
 
@@ -253,6 +255,24 @@ test("用户字段优先：默认条目的用户值保留，没改的字段被�
   assert.equal(model.limit.context, 2_000_000)
   assert.equal(typeof model.limit.output, "number", "用户没改的 output 不能被吃掉")
   assert.equal(model.apiId, "deepseek-v4.1-flash-external")
+})
+
+test("旧版本默认 output=32000 自动迁移到 8192，其他自定义值保留", () => {
+  const id = "DeepSeek-V4.1flash-1017"
+  const legacy = mergeModels(defaults, {
+    [id]: { ...defaults[id], limit: { ...defaults[id].limit, output: LEGACY_DEFAULT_OUTPUT } },
+  })
+  const custom16k = mergeModels(defaults, {
+    [id]: { ...defaults[id], limit: { ...defaults[id].limit, output: 16_000 } },
+  })
+  const custom64k = mergeModels(defaults, {
+    [id]: { ...defaults[id], limit: { ...defaults[id].limit, output: 64_000 } },
+  })
+
+  assert.equal(legacy[id].limit.output, DEFAULT_OUTPUT)
+  assert.equal(custom16k[id].limit.output, 16_000)
+  assert.equal(custom64k[id].limit.output, 64_000)
+  assert.equal(defaults[id].limit.output, DEFAULT_OUTPUT)
 })
 
 test("自定义显示名只去掉首尾空白，不退回模型 id", () => {

@@ -24,7 +24,7 @@ import {
   DEFAULT_MODEL,
   FIRST_LINE_TEXTS,
 } from "../src/hooks/loader.mjs"
-import { DISPLAY_BY_SLOT, MODEL_ALIASES, UNAVAILABLE_MODEL_IDS } from "../src/context.mjs"
+import { DEFAULT_OUTPUT, DISPLAY_BY_SLOT, MODEL_ALIASES, UNAVAILABLE_MODEL_IDS } from "../src/context.mjs"
 
 const CHAT_URL = "https://yybadaccess.3g.qq.com/v1/chat/completions"
 
@@ -1035,6 +1035,67 @@ test("issue #34：403 兜底重试成功后，响应头也要写展示名（不�
     assert.equal(res.status, 200)
     assert.ok(s.calls.length >= 2, "应当重试过一次")
     assert.equal(res.headers.get("x-marvis-actual-model"), "DeepSeek-V4.1flash-1017")
+  } finally {
+    s.restore()
+  }
+})
+
+test("上下文溢出：max_tokens=32000 自动降到 8192 并重试成功", async () => {
+  let n = 0
+  const s = stubFetch(() => {
+    n += 1
+    return n === 1
+      ? upstreamError(400, { code: 3000100, msg: "input and requested output budget exceeds model total context capacity" })
+      : upstreamOk()
+  })
+  try {
+    const req = requestFor("DeepSeek-V4.1flash-1017")
+    const body = JSON.parse(req.init.body)
+    body.max_tokens = 32_000
+    req.init.body = JSON.stringify(body)
+    const res = await (await loaderOf()).fetch(req.url, req.init)
+    assert.equal(res.status, 200)
+    assert.equal(s.calls.length, 2)
+    assert.equal(JSON.parse(s.calls[0].init.body).max_tokens, 32_000)
+    assert.equal(JSON.parse(s.calls[1].init.body).max_tokens, DEFAULT_OUTPUT)
+  } finally {
+    s.restore()
+  }
+})
+
+test("上下文溢出：max_completion_tokens 同样只重试一次并按当前值减半", async () => {
+  let n = 0
+  const s = stubFetch(() => {
+    n += 1
+    return n === 1
+      ? upstreamError(400, { msg: "max input token error" })
+      : upstreamOk()
+  })
+  try {
+    const req = requestFor("DeepSeek-V4.1flash-1017")
+    const body = JSON.parse(req.init.body)
+    body.max_completion_tokens = 16_000
+    req.init.body = JSON.stringify(body)
+    const res = await (await loaderOf()).fetch(req.url, req.init)
+    assert.equal(res.status, 200)
+    assert.equal(s.calls.length, 2)
+    assert.equal(JSON.parse(s.calls[1].init.body).max_completion_tokens, 8_000)
+  } finally {
+    s.restore()
+  }
+})
+
+test("上下文溢出：预算已低于可重试范围时不循环请求", async () => {
+  const s = stubFetch(() => upstreamError(400, { code: 3000100, msg: "context capacity exceeded" }))
+  try {
+    const req = requestFor("DeepSeek-V4.1flash-1017")
+    const body = JSON.parse(req.init.body)
+    body.max_tokens = 1_024
+    req.init.body = JSON.stringify(body)
+    const res = await (await loaderOf()).fetch(req.url, req.init)
+    assert.equal(res.status, 502)
+    assert.equal(s.calls.length, 1)
+    assert.equal((await res.json()).error.code, "context_overflow")
   } finally {
     s.restore()
   }
