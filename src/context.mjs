@@ -75,8 +75,11 @@ export const ICON =
  */
 export const REFRESH_LEAD_MS = 5 * 60_000
 
-/** 默认输出上限（Marvis 的 default 槽位写的是 32000） */
-const DEFAULT_OUTPUT = 32_000
+/** 默认输出上限：给长历史消息留出上下文空间。 */
+export const DEFAULT_OUTPUT = 8_192
+
+/** 0.5.11-fix1 及更早版本落盘的默认值，用于配置迁移。 */
+export const LEGACY_DEFAULT_OUTPUT = 32_000
 
 /**
  * 静态模型表 —— 没人登录时也能显示。

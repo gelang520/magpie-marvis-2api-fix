@@ -28,6 +28,8 @@ import {
   PROVIDER_NAME,
   SDK,
   BASE_V1,
+  DEFAULT_OUTPUT,
+  LEGACY_DEFAULT_OUTPUT,
   staticModels,
   canonicalModelId,
   displayModelId,
@@ -111,6 +113,23 @@ function normalizeName(rawName, id) {
   return name === "" || toDisplayName(name) !== name ? id : name
 }
 
+/**
+ * 合并 limit，并把旧版本插件自动写入的 32000 迁移到新的保守默认值。
+ *
+ * 32000 无法和用户手工设置的同值区分，所以只把这个历史默认值迁移；
+ * 16000、64000 等其他用户值继续原样保留。
+ */
+function mergeLimit(userModel, defaultModel) {
+  const merged = { ...(defaultModel?.limit ?? {}), ...(userModel?.limit ?? {}) }
+  if (
+    Number(userModel?.limit?.output) === LEGACY_DEFAULT_OUTPUT
+    && Number(defaultModel?.limit?.output) === DEFAULT_OUTPUT
+  ) {
+    merged.output = DEFAULT_OUTPUT
+  }
+  return merged
+}
+
 /** 合并一个默认表内的模型：用户字段优先，缺的用默认值补；键 / id / name 一律用真实显示名 */
 function mergeModel(userModel, defaultModel, id) {
   const merged = { ...(defaultModel ?? {}), ...(userModel ?? {}) }
@@ -118,7 +137,7 @@ function mergeModel(userModel, defaultModel, id) {
   merged.apiId = canonicalModelId(userModel?.apiId ?? defaultModel?.apiId ?? id)
 
   // limit 逐字段合并 —— 只改 context 的用户不该把 output 也吃掉
-  merged.limit = { ...(defaultModel?.limit ?? {}), ...(userModel?.limit ?? {}) }
+  merged.limit = mergeLimit(userModel, defaultModel)
 
   // config 形状用 modalities 数组 + tool_call 下划线；用户可能只改了其中一个
   if (userModel?.modalities || defaultModel?.modalities) {

@@ -9,7 +9,7 @@
 // ⚠ 实测：把 UAL 签名头（md5 body+ts+accessKey+nonce）加到模型网关上是**错的** ——
 //   会从 403 风控变成 401 登录态过期。那套只用于 /v3/*。
 
-import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY, SERVED_BY_SLOT, IMAGE_SLOT, sameModelFamily, displayForFamily } from "../context.mjs"
+import { BASE_V1, DEFAULT_MODEL, DEFAULT_OUTPUT, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY, SERVED_BY_SLOT, IMAGE_SLOT, sameModelFamily, displayForFamily } from "../context.mjs"
 import { llmHeaders } from "../marvis/protocol.mjs"
 import { riskCooldownLeft, noteRiskCooldown, clearRiskCooldown } from "../marvis/fingerprint.mjs"
 import { ImageError, generateImages } from "../marvis/image.mjs"
@@ -404,6 +404,48 @@ function errorResponse(status, code, message, headers = {}) {
     status,
     headers: { "content-type": "application/json", ...headers },
   })
+}
+
+const MIN_CONTEXT_RETRY_OUTPUT = 1_024
+const OUTPUT_BUDGET_FIELDS = ["max_tokens", "max_completion_tokens"]
+
+/** 上游上下文容量错误的业务码和常见文案。 */
+function isContextOverflowText(text) {
+  return /3000100|max\s*input\s*token|context\s*(?:window|capacity|length|limit|overflow)|input\s+(?:is\s+)?too\s+long/i.test(String(text || ""))
+}
+
+/**
+ * 复制请求体并把显式输出预算降到更保守的值。
+ * 返回 null 表示请求体没有可降低的预算，或已经低于最小重试值。
+ */
+function reducedOutputBudgetBody(json) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return null
+  let next = null
+  for (const field of OUTPUT_BUDGET_FIELDS) {
+    const raw = json[field]
+    const value = typeof raw === "number"
+      ? raw
+      : typeof raw === "string" && raw.trim() !== ""
+        ? Number(raw)
+        : NaN
+    if (!Number.isFinite(value) || value <= 0) continue
+    const target = Math.max(MIN_CONTEXT_RETRY_OUTPUT, Math.min(DEFAULT_OUTPUT, Math.floor(value / 2)))
+    if (target >= value) continue
+    next ??= { ...json }
+    next[field] = target
+  }
+  return next
+}
+
+function contextOverflowResponse(text, retried) {
+  return errorResponse(
+    502,
+    "context_overflow",
+    "Marvis 这一发拒收：输入历史与输出预算合计超过模型上下文容量；"
+      + (retried ? "已自动降低输出预算重试，但仍被拒收；" : "请求没有可再降低的输出预算；")
+      + "请缩短历史消息或调小 max_tokens / max_completion_tokens。"
+      + "已交给宿主换下一个 provider。原始返回：" + String(text || "").slice(0, 200),
+  )
 }
 
 /**
@@ -930,6 +972,45 @@ export function loaderHook(input, options = {}) {
         } catch {
           /* 读不出来就按状态码判 */
         }
+        // 输入和输出预算共用模型上下文容量。先把显式输出预算降一档重试一次，
+        // 只有第二次仍是上下文错误时才交给宿主换 provider；其它错误继续走统一分流。
+        if (isContextOverflowText(text)) {
+          let currentJson = requestJson
+          if (typeof body === "string") {
+            try {
+              const parsed = JSON.parse(body)
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) currentJson = parsed
+            } catch {
+              /* 下面按原始解析结果判断是否能重试 */
+            }
+          }
+          const reduced = reducedOutputBudgetBody(currentJson)
+          if (!reduced) return contextOverflowResponse(text, false)
+          body = JSON.stringify(reduced)
+          try {
+            response = await callUpstream(body)
+          } catch {
+            return contextOverflowResponse(text, true)
+          }
+          if (response.ok) {
+            try {
+              clearRiskCooldown(creds.openid)
+            } catch { /* 清计时失败不影响请求 */ }
+            try {
+              console.error(
+                "[marvis] context overflow 重试成功 output="
+                  + JSON.stringify(OUTPUT_BUDGET_FIELDS.map((field) => reduced[field]).filter((v) => v !== undefined)),
+              )
+            } catch {}
+            return finalizeResponse(response)
+          }
+          try {
+            text = await response.clone().text()
+          } catch {
+            text = ""
+          }
+          if (isContextOverflowText(text)) return contextOverflowResponse(text, true)
+        }
 
         // 额度耗尽：上游 402 + 3000001「用户名下token不足」。
         // 同样必须是 429 —— 402 的语义是「客户端该付费」，magpie 会把它当终态直接甩给用户，
@@ -1030,18 +1111,6 @@ export function loaderHook(input, options = {}) {
               `\n兜底：${fallback}` +
               (retryable ? "\n（按 MARVIS_403_RETRYABLE 当作临时状态返回 429，建议 60 秒后重试）" : ""),
             retryable ? { "retry-after": "60" } : {},
-          )
-        }
-        // 上游「输入太长」：**必须转成 5xx**，否则宿主把它当客户端错误直接回给对话，
-        // 不会换下一家。实测同一份 49 万 tokens 的请求，上一发 200、这一发
-        // `400 max input token error`，说明上限是按后端节点浮动的，不是固定窗口 ——
-        // 所以正确的处理是「这家这发接不住，换一家」，而不是报错给用户。
-        if (/max\s*input\s*token|3000100/i.test(text)) {
-          return errorResponse(
-            502,
-            "context_overflow",
-            "Marvis 这一发拒收（max input token error，按后端节点浮动，非固定窗口）；"
-              + "已交给宿主换下一个 provider。原始返回：" + text.slice(0, 200),
           )
         }
         // 上游「瞬时不合法参数」：同一份报文换个账号/重发就 200。
