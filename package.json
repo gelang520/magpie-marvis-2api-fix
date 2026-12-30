@@ -1,6 +1,6 @@
 {
   "name": "magpie-marvis-2api",
-  "version": "0.5.11",
+  "version": "0.5.11-fix1",
   "description": "magpie / OpenCode provider plugin for Tencent Marvis: its DeepSeek V4 Pro/Flash, Claude Opus/Sonnet 4.6, GPT-5.4, Hy3 and HY Vision models through the Marvis model gateway — no API key to paste, sign in with QQ or WeChat.",
   "type": "module",
   "main": "./index.mjs",
@@ -19,12 +19,15 @@
     "CHANGELOG.md",
     "MULTI-PROVIDER.md",
     "NOTICE.md",
+    "THIRD-PARTY.md",
     "LICENSE",
     "extract-contract.py",
     "registry-entry.json",
     "tests",
     "scripts",
     "examples",
+    "docs",
+    "deploy",
     "GUIDE.md",
     "OFFICIAL-SOURCES.md",
     "SCORING.md",
@@ -84,12 +87,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/try2223/magpie-marvis-2api.git"
+    "url": "git+https://github.com/gelang520/magpie-marvis-2api-fix.git"
   },
   "bugs": {
-    "url": "https://github.com/try2223/magpie-marvis-2api/issues"
+    "url": "https://github.com/gelang520/magpie-marvis-2api-fix/issues"
   },
-  "homepage": "https://github.com/try2223/magpie-marvis-2api#readme",
+  "homepage": "https://github.com/gelang520/magpie-marvis-2api-fix#readme",
   "optionsExample": {
     "_说明": "首行兜底：被上游内容过滤拦下时，把 system 首行换成不含任何 agent 产品名的句子重试一次。mode=off 只走内置白名单；blocked（默认）只在被拦后兜底；always 每个请求都换成 text。text 留空 = 内置兜底句 You are a helpful assistant.",
     "firstLine": {

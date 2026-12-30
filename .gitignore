@@ -14,3 +14,25 @@ tmp/
 # Python 字节码（参考出票服务是 Python）
 __pycache__/
 *.pyc
+
+# Runtime account data and local deployment artifacts are never published.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.sqlite
+*.sqlite3
+*.db
+*.har
+*.dmp
+credentials*.json
+accounts*.json
+cookies*.txt
+providers.json
+plugin-auth.json
+auth.json
+logins.json
+settings.json
+marvis-risk-cooldown.json
+marvis-defaults-applied.json

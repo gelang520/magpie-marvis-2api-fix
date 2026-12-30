@@ -142,6 +142,8 @@ jobs:
           gh release upload "$REF_NAME" *.zip *.tgz scripts/get-official-qimei.ps1 --clobber
 
   npm:
+    # The repair fork is distributed through GitHub; this npm package belongs to upstream.
+    if: github.repository == 'try2223/magpie-marvis-2api'
     runs-on: ubuntu-latest
     needs: release
     # Trusted Publishing（OIDC）：不用 NPM_TOKEN，由 GitHub 签发短期身份给 npm 校验。
