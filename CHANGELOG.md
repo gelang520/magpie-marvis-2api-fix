@@ -1,3 +1,14 @@
+## 0.5.11-fix4 - 2027-01-01（社区修复版）
+
+- 403 诊断按实际兜底分支输出：`not_applicable`（请求里没有 system/developer 消息，没有首行可改写）不再套用「系统提示词首句被当成身份指纹」文案，改为说明这次拦截与首行无关、指向设备指纹 / 出口 IP 风控，并建议先停几分钟、在面板「Marvis QIMEI36」换一枚设备码或换网络出口；`retried_still_blocked`、`retried_system_to_user_still_blocked`、`system_to_user_failed` 各自附带已执行的兜底步骤与下一步排查方向。错误状态仍是 `403 content_filtered`，结尾的 `兜底：…` 字段格式不变。
+- 同签名 60 秒本地短路的提示同步改用同一套分支文案，保留「上次兜底：…」「兜底：skipped」「本地短路」字段。
+- 修正 `hasRewritableSystem`：system/developer 消息的 content 为 `[{type:"text",text}]` 或 `{text}` 形态时同样判为可改写。此前只认字符串，数组形态会被误判成 `not_applicable`，并跳过 `first_line_always` 的换句重试。
+- 修正 `firstLineInBody`：同时识别 `developer` 角色，并用 `textOfContent` 读取字符串 / 数组 / `{text}` 三种 content。此前 developer 消息或数组 content 读出的首行为空串，首行已经等于自写首行时还会白发一次同样的换句重试。
+- `package.json` 的 `optionsExample` 换成与插件选项一致的新形状 `{"提示词首行替换": "…"}`，示例句与内置通用句一致、不含任何 agent 产品名；`magpie.options` 的默认示例句同步改为该通用句。
+- 新增 5 条回归用例（`tests/always-mode-fallback.test.mjs` 第 4–8 条）：纯 user 请求的 `not_applicable` 诊断、system 数组 content 的 always 换句重试、developer 首行相同不重复重试、developer + 数组 content 的 always 改写与换句、`retried_still_blocked` 诊断。这 5 条在 0.5.11-fix3 的 loader 上全部失败，在 0.5.11-fix4 上全部通过。
+- 线上实测（2027-01-01，服务器 103.143.231.105:3065，模型 `deepseek-v4.1-flash-official`）：仅含一条 `user:"hi …"`、115 字节、没有 system 的请求同样返回 403 / 4100406「非法请求」；带通用句 system（260 字节）、system 为内容数组（288 字节）、developer 角色（291 字节）也全部 403。宿主日志显示同一请求被扇出到约 11–12 个账号，每个账号都在约 0.03 秒内返回 4100406，同一时段其它模型请求正常完成。结论：这一轮 4100406 的拦截点在设备指纹 / 出口 IP，不在 system 首行；插件已按实际情况给出诊断，并保留原有三级首行兜底。
+- 本地验证：`node --test` 272 项，244 通过，28 跳过，0 失败；`node scripts/check.mjs` 42 项通过，0 警告，0 失败。
+
 ## 0.5.11-fix3 - 2027-01-01（社区修复版）
 
 - 修复 `first_line_always` 模式自写首行被 403 拦截后跳过首行重试的问题：现在从可用候选取一句与当前首行不同、且未命中已知黑名单的通用句重试一次；成功直接返回上游 200 并照常经过 `finalizeResponse`。

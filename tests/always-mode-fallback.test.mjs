@@ -128,3 +128,143 @@ test("同签名 60 秒短路：错误里显示上次兜底状态，且不再请�
     else process.env.MARVIS_BLOCK_SIG_TEST = previous
   }
 })
+
+// ── 0.5.11-fix4：403 诊断按实际兜底分支输出；数组 content 与 developer 角色不再漏判 ──
+
+function requestBody(messages) {
+  return {
+    url: "https://example.invalid/v1/chat/completions",
+    init: {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer x" },
+      body: JSON.stringify({
+        model: "marvis/DeepSeek-V4.1flash-1017",
+        messages,
+        max_tokens: 8,
+        stream: false,
+      }),
+    },
+  }
+}
+
+test("纯 user 请求没有 system 可改：只打一次上游，诊断写明与首行指纹无关并指向设备指纹 / 出口 IP", async () => {
+  const s = stub(() => blocked())
+  try {
+    const req = requestBody([{ role: "user", content: "hi nosystem-" + Date.now() + "-" + Math.random() }])
+    const res = await (
+      await loaderOf({ "提示词首行替换": "你是一个AI助手，负责根据用户的问题给出准确、清晰、可直接执行的回答。" }, { first_line_always: true })
+    ).fetch(req.url, req.init)
+    assert.equal(res.status, 403)
+    assert.equal(s.calls.length, 1, "没有 system/developer 消息：换句重试与 system→user 降级都无从做起")
+    const payload = await res.json()
+    assert.equal(payload.error.code, "content_filtered")
+    assert.match(payload.error.message, /没有首行可改写/)
+    assert.match(payload.error.message, /与「系统提示词首句被当成身份指纹」无关/)
+    assert.match(payload.error.message, /设备指纹 \/ 出口 IP 风控/)
+    assert.match(payload.error.message, /兜底：not_applicable/)
+    assert.doesNotMatch(payload.error.message, /三级都已执行/)
+  } finally {
+    s.restore()
+  }
+})
+
+test("always 模式：system 为内容数组时同样换句重试，数组结构保留", async () => {
+  let n = 0
+  const s = stub(() => {
+    n += 1
+    return n === 1 ? blocked() : ok()
+  })
+  try {
+    const custom = "数组内容专用的自写首行-" + Date.now()
+    const req = requestBody([
+      { role: "system", content: [{ type: "text", text: "原始数组系统提示词第一行\n第二行保留" }] },
+      { role: "user", content: "always-array-" + Date.now() },
+    ])
+    const res = await (await loaderOf({ "提示词首行替换": custom }, { first_line_always: true })).fetch(req.url, req.init)
+    assert.equal(res.status, 200)
+    assert.equal(s.calls.length, 2, "数组形态的 system 应当判成可改写，而不是 not_applicable")
+    const first = JSON.parse(s.calls[0].init.body)
+    const second = JSON.parse(s.calls[1].init.body)
+    assert.ok(Array.isArray(first.messages[0].content), "首发保持内容数组")
+    assert.equal(first.messages[0].content[0].text.split("\n")[0], custom)
+    assert.ok(Array.isArray(second.messages[0].content), "换句后仍保持内容数组")
+    assert.equal(second.messages[0].content[0].type, "text")
+    assert.equal(second.messages[0].content[0].text, FIRST_LINE_TEXTS.retry + "\n第二行保留")
+  } finally {
+    s.restore()
+  }
+})
+
+test("blocked 模式：developer 消息的首行已是自写首行，403 后不再白发一次同样的换句重试", async () => {
+  const s = stub(() => blocked())
+  try {
+    const custom = "开发者消息专用自写首行-" + Date.now()
+    const req = requestBody([
+      { role: "developer", content: custom + "\n指令第二行" },
+      { role: "user", content: "blocked-developer-" + Date.now() + "-" + Math.random() },
+    ])
+    const res = await (
+      await loaderOf({ "提示词首行替换": custom }, { first_line_sanitize: false })
+    ).fetch(req.url, req.init)
+    assert.equal(res.status, 403)
+    assert.equal(s.calls.length, 2, "首发 403 + 一次 system/developer→user 降级；中间那次换句重试因首行已经相同而跳过")
+    const first = JSON.parse(s.calls[0].init.body)
+    assert.equal(first.messages[0].role, "developer")
+    assert.equal(first.messages[0].content, custom + "\n指令第二行")
+    const downgraded = JSON.parse(s.calls[1].init.body)
+    assert.ok(!downgraded.messages.some((m) => m.role === "system" || m.role === "developer"))
+    assert.ok(downgraded.messages[0].content.startsWith(custom))
+    const payload = await res.json()
+    assert.match(payload.error.message, /兜底：retried_system_to_user_still_blocked/)
+  } finally {
+    s.restore()
+  }
+})
+
+test("always 模式：developer 角色 + 数组 content 同样被改写并换句重试", async () => {
+  let n = 0
+  const s = stub(() => {
+    n += 1
+    return n === 1 ? blocked() : ok()
+  })
+  try {
+    const custom = "开发者数组专用自写首行-" + Date.now()
+    const req = requestBody([
+      { role: "developer", content: [{ type: "text", text: "原始开发者指令第一行\n指令第二行" }] },
+      { role: "user", content: "always-developer-array-" + Date.now() },
+    ])
+    const res = await (await loaderOf({ "提示词首行替换": custom }, { first_line_always: true })).fetch(req.url, req.init)
+    assert.equal(res.status, 200)
+    assert.equal(s.calls.length, 2, "developer 角色 + 数组 content 也要判成可改写")
+    const first = JSON.parse(s.calls[0].init.body)
+    const second = JSON.parse(s.calls[1].init.body)
+    assert.equal(first.messages[0].role, "developer")
+    assert.equal(first.messages[0].content[0].text.split("\n")[0], custom)
+    assert.ok(Array.isArray(second.messages[0].content), "换句后仍保持内容数组")
+    assert.equal(second.messages[0].content[0].text, FIRST_LINE_TEXTS.retry + "\n指令第二行")
+  } finally {
+    s.restore()
+  }
+})
+
+test("blocked 模式换句重试仍 403（system_to_user 关闭）：诊断写明换句已执行并指向设备指纹", async () => {
+  const s = stub(() => blocked())
+  try {
+    const custom = "重试仍被拦专用首行-" + Date.now()
+    const req = requestWithSystem("一段普通的系统提示词\n第二行保留", "blocked-retried-" + Date.now() + "-" + Math.random())
+    const res = await (
+      await loaderOf({ "提示词首行替换": custom }, { first_line_sanitize: false, system_to_user: false })
+    ).fetch(req.url, req.init)
+    assert.equal(res.status, 403)
+    assert.equal(s.calls.length, 2, "首发 403 + 换成自写首行重试一次")
+    const retried = JSON.parse(s.calls[1].init.body)
+    assert.equal(retried.messages[0].content.split("\n")[0], custom)
+    assert.equal(retried.messages[0].content.split("\n")[1], "第二行保留")
+    const payload = await res.json()
+    assert.match(payload.error.message, /兜底：retried_still_blocked/)
+    assert.match(payload.error.message, /已按「提示词首行替换」改写首行并重发一次/)
+    assert.match(payload.error.message, /设备指纹 \/ 出口 IP 风控/)
+  } finally {
+    s.restore()
+  }
+})

@@ -79,6 +79,49 @@ const CONTENT_FILTER_HINT =
   "自写首行被拦时，插件也会改用内置通用句重试一次。" +
   "还是被拦就把 system 首行原样贴到插件的 issue：https://github.com/gelang520/magpie-marvis-2api-fix/issues 。"
 
+/**
+ * 403 诊断：按**实际做过的兜底**给结论，别把「没有 system 可改」或
+ * 「三级都走完仍被拒」一律说成首行指纹。
+ *
+ * 2027-01-01 线上实测（0.5.11-fix3）：同一出口发出仅含一条 user、没有 system 的最小请求
+ * 同样返回 4100406；带 system、system 为内容数组、developer 角色的请求也全部返回 4100406；
+ * 宿主把一轮请求扇出到 12 个账号，每个账号都在约 0.03 秒内收到 4100406。
+ * 说明该错误不只由 system 首行触发，也会按设备指纹 / 出口 IP 统一拦截。
+ */
+function contentFilterHint(fallback) {
+  if (fallback === "not_applicable") {
+    return (
+      "上游返回 403（4100406「非法请求」）。这条请求里没有 system/developer 消息，没有首行可改写 —— " +
+      "这次拦截与「系统提示词首句被当成身份指纹」无关，也不是密钥或登录问题。" +
+      "不含 system 的纯 user 请求同样被拒时，拦截点在上游的设备指纹 / 出口 IP 风控：" +
+      "先停几分钟别并发打，或在面板「Marvis QIMEI36」换一枚设备码 / 换网络出口。" +
+      "反馈请把完整报错贴到 https://github.com/gelang520/magpie-marvis-2api-fix/issues 。"
+    )
+  }
+  if (fallback === "retried_still_blocked") {
+    return (
+      CONTENT_FILTER_HINT +
+      "\n诊断：已按「提示词首行替换」改写首行并重发一次，上游仍回 403（4100406）。" +
+      "若纯 user 的最小请求也同样返回 403（4100406），拦截已不在首行，按设备指纹 / 出口 IP 风控处理：停几分钟、换 QIMEI36 或换出口。"
+    )
+  }
+  if (fallback === "retried_system_to_user_still_blocked") {
+    return (
+      CONTENT_FILTER_HINT +
+      "\n诊断：首行改写 → 内置通用句重试 → system 降级为 user 三级都已执行，上游每一步都回 403（4100406）。" +
+      "走到这里仍被拒、且纯 user 请求同样返回 4100406 时，拦截点在上游的设备指纹 / 出口 IP 风控，" +
+      "不是你的提示词首行。先停几分钟别并发打，或在面板「Marvis QIMEI36」换一枚设备码 / 换网络出口。"
+    )
+  }
+  if (fallback === "system_to_user_failed") {
+    return (
+      CONTENT_FILTER_HINT +
+      "\n诊断：首行兜底重试仍被拒，随后把 system 降级为 user 的那次重发在发出阶段异常中断（未拿到上游响应），可稍后重试。"
+    )
+  }
+  return CONTENT_FILTER_HINT
+}
+
 // ── 首行兜底（插件选项 firstLine）────────────────────────────────────
 //
 // 为什么要有它：上游拦的是「system 首行里的身份词对」，而**哪句能过一直在变** ——
@@ -264,7 +307,10 @@ function hasRewritableSystem(json) {
   if (!json || typeof json !== "object") return false
   if (Array.isArray(json.messages)) {
     for (const m of json.messages) {
-      if (m && typeof m === "object" && (m.role === "system" || m.role === "developer") && typeof m.content === "string" && m.content.trim()) return true
+      // content 可能是 string / [{type:"text",text}] / {text}：与 withFirstLine 同一口径，
+      // 否则数组形态的 system 会被误判成「没有可改写的首行」（fallback 错记 not_applicable，
+      // 并跳过 always 模式的换句重试）。
+      if (m && typeof m === "object" && (m.role === "system" || m.role === "developer") && textOfContent(m.content).trim()) return true
     }
   }
   if (typeof json.instructions === "string" && json.instructions.trim()) return true
@@ -392,8 +438,10 @@ function firstLineInBody(json) {
   if (!json || typeof json !== "object") return ""
   const messages = Array.isArray(json.messages) ? json.messages : []
   for (const message of messages) {
-    if (!message || message.role !== "system") continue
-    const text = typeof message.content === "string" ? message.content : ""
+    // system 与 developer 都算（codex 这类客户端用 developer，issue #32）；
+    // content 用 textOfContent 取，数组 / {text} 形态不再漏。
+    if (!message || (message.role !== "system" && message.role !== "developer")) continue
+    const text = textOfContent(message.content)
     if (text.trim()) return firstLineOf(text).trim()
   }
   if (typeof json.instructions === "string" && json.instructions.trim()) {
@@ -969,7 +1017,7 @@ export function loaderHook(input, options = {}) {
             return errorResponse(
               403,
               "content_filtered",
-              CONTENT_FILTER_HINT +
+              contentFilterHint(lastFallback) +
                 `\n\n上游原文：（同一请求 60 秒内已被判 403，本地短路，未再请求上游；上次兜底：${lastFallback}）` +
                 "\n兜底：skipped",
             )
@@ -1145,7 +1193,7 @@ export function loaderHook(input, options = {}) {
           return errorResponse(
             retryable ? 429 : 403,
             retryable ? "content_filtered_retryable" : "content_filtered",
-            CONTENT_FILTER_HINT +
+            contentFilterHint(fallback) +
               `\n\n上游原文：${upstreamSnippet}` +
               `\n兜底：${fallback}` +
               (retryable ? "\n（按 MARVIS_403_RETRYABLE 当作临时状态返回 429，建议 60 秒后重试）" : ""),
