@@ -59,7 +59,7 @@ const AUTH_EXPIRED = /4100403|登录态过期|未登录/
  * ⚠ 不要把「改哪一句」写死成唯一修法：不同客户端首句不同（issue #38 的 ZCode 提示词不可配置，
  *   用户侧根本没有可改的地方），写死一家会在别家命中时把人带偏。
  */
-/** 403 同签名短路缓存（body hash → 时间戳），issue #32：客户端会把同一份内容重打几十次 */
+/** 403 同签名短路缓存（body hash → { at, fallback }），issue #32：客户端会把同一份内容重打几十次 */
 const BLOCKED_SIG_TTL_MS = 60_000
 const blockedSignatures = new Map()
 const loggedSigs = new Set()
@@ -76,6 +76,7 @@ const CONTENT_FILTER_HINT =
   "插件不再替你猜「哪句能过」—— 上游的黑名单一直在长，今天能过的改写明天就被加进去。" +
   "首行请自己写一句：设置 → 插件 → 本插件「选项」把「提示词首行替换」换成你的话" +
   "（别写任何 agent 产品名），再打开卡片上的「每个请求都改写首行」；只想被拦后兜底就保持默认。" +
+  "自写首行被拦时，插件也会改用内置通用句重试一次。" +
   "还是被拦就把 system 首行原样贴到插件的 issue：https://github.com/gelang520/magpie-marvis-2api-fix/issues 。"
 
 // ── 首行兜底（插件选项 firstLine）────────────────────────────────────
@@ -192,7 +193,27 @@ function firstLineOption(input, options) {
   const mode = always ? "always" : blocked ? "blocked" : "off"
   // 403 重试用「另一句」：用户自定义了就用用户那句（保持可控），否则用内置第二句
   const retryText = text === FALLBACK_FIRST_LINE ? FALLBACK_FIRST_LINE_2 : text
-  return { mode, text, retryText, sanitize, systemToUser }
+  return { mode, text, retryText, sanitize, systemToUser, fallback: blocked }
+}
+
+/**
+ * always 模式下自写首行被 403 拦下时，挑一句可用的替代首行再试一次。
+ *
+ * 当前实际发出的首行就是 `firstLine.text`，因此跳过与它相同的句子；
+ * 同时跳过已知黑名单句，避免把同一发请求又送回必拦路径。
+ */
+function alternativeFirstLine(firstLine) {
+  const current = String(firstLine.text || "").trim()
+  const seen = new Set()
+  for (const raw of [firstLine.retryText, FALLBACK_FIRST_LINE_2, FALLBACK_FIRST_LINE]) {
+    const candidate = typeof raw === "string" ? raw.trim() : ""
+    if (!candidate || seen.has(candidate)) continue
+    seen.add(candidate)
+    if (candidate === current) continue
+    if (firstLineBlocked(candidate)) continue
+    return candidate
+  }
+  return null
 }
 
 /**
@@ -938,12 +959,19 @@ export function loaderHook(input, options = {}) {
         const blockSig = `${body ? String(body).length : 0}:${hashText(originalBody || body || "")}`
         if (blockSigEnabled()) {
           const nowMs = Date.now()
-          for (const [k, at] of blockedSignatures) if (nowMs - at > BLOCKED_SIG_TTL_MS) blockedSignatures.delete(k)
-          if (blockedSignatures.has(blockSig)) {
+          for (const [k, entry] of blockedSignatures) {
+            const at = typeof entry === "number" ? entry : entry?.at
+            if (!Number.isFinite(at) || nowMs - at > BLOCKED_SIG_TTL_MS) blockedSignatures.delete(k)
+          }
+          const cached = blockedSignatures.get(blockSig)
+          if (cached) {
+            const lastFallback = typeof cached === "string" ? "unknown" : (cached.fallback || "unknown")
             return errorResponse(
               403,
               "content_filtered",
-              CONTENT_FILTER_HINT + "\n\n上游原文：（同一请求 60 秒内已被判 403，本地短路，未再请求上游）\n兜底：skipped",
+              CONTENT_FILTER_HINT +
+                `\n\n上游原文：（同一请求 60 秒内已被判 403，本地短路，未再请求上游；上次兜底：${lastFallback}）` +
+                "\n兜底：skipped",
             )
           }
         }
@@ -1079,6 +1107,17 @@ export function loaderHook(input, options = {}) {
             }
             fallback = "retried_still_blocked"
           }
+          if (firstLine.mode === "always" && firstLine.fallback && requestJson && rewritable) {
+            const alt = alternativeFirstLine(firstLine)
+            if (alt) {
+              const retried = await retryWithFallbackFirstLine(requestJson, alt)
+              if (retried) {
+                try { console.error("[marvis] 403 重试成功 fallback=retried") } catch { /* 没有 console 就算了 */ }
+                return finalizeResponse(retried)
+              }
+              fallback = "retried_still_blocked"
+            }
+          }
           // 第三级：不管前面是“清洗后直接 403”还是“兜底重试仍 403”，都把 system 降级成独立 user 再试一次
           if (firstLine.systemToUser !== false && requestJson) {
             const converted = systemToUserBody(requestJson)
@@ -1094,7 +1133,7 @@ export function loaderHook(input, options = {}) {
             }
           }
           // 记下签名：60 秒内同样的字节再来就直接本地短路（issue #32）
-          if (blockSigEnabled()) blockedSignatures.set(blockSig, Date.now())
+          if (blockSigEnabled()) blockedSignatures.set(blockSig, { at: Date.now(), fallback })
           const upstreamSnippet = text.replace(/\s+/g, " ").slice(0, 200)
           // 上游原文进 magpie 日志（同一签名 60 秒只打一次），issue #32 需要的"上游 body 前 300 字"
           if (blockSigEnabled() && !loggedSigs.has(blockSig)) {
