@@ -7,6 +7,7 @@
 - `package.json` 的 `optionsExample` 换成与插件选项一致的新形状 `{"提示词首行替换": "…"}`，示例句与内置通用句一致、不含任何 agent 产品名；`magpie.options` 的默认示例句同步改为该通用句。
 - 新增 5 条回归用例（`tests/always-mode-fallback.test.mjs` 第 4–8 条）：纯 user 请求的 `not_applicable` 诊断、system 数组 content 的 always 换句重试、developer 首行相同不重复重试、developer + 数组 content 的 always 改写与换句、`retried_still_blocked` 诊断。这 5 条在 0.5.11-fix3 的 loader 上全部失败，在 0.5.11-fix4 上全部通过。
 - 线上实测（2027-01-01，服务器 103.143.231.105:3065，模型 `deepseek-v4.1-flash-official`）：仅含一条 `user:"hi …"`、115 字节、没有 system 的请求同样返回 403 / 4100406「非法请求」；带通用句 system（260 字节）、system 为内容数组（288 字节）、developer 角色（291 字节）也全部 403。宿主日志显示同一请求被扇出到约 11–12 个账号，每个账号都在约 0.03 秒内返回 4100406，同一时段其它模型请求正常完成。结论：这一轮 4100406 的拦截点在设备指纹 / 出口 IP，不在 system 首行；插件已按实际情况给出诊断，并保留原有三级首行兜底。
+- 同步复测（2027-01-01 06:44，同一服务器已运行 0.5.11-fix4）：同一组四种请求（115 / 260 / 288 / 291 字节，各带新的 nonce）全部 200 流式返回，用时 8.9 / 2.3 / 2.7 / 2.3 秒；插件日志只记 `实际落点（同族）：deepseek-v4.1-flash-official → deepseek-v4.1-flash-external`，没有 403 与换句重试，距 06:32 的 403 约 11 分钟。说明这轮 4100406 是按设备 / 出口的限时风控，恢复后同一请求原样通过，与首行无关。
 - 本地验证：`node --test` 272 项，244 通过，28 跳过，0 失败；`node scripts/check.mjs` 42 项通过，0 警告，0 失败。
 
 ## 0.5.11-fix3 - 2027-01-01（社区修复版）
