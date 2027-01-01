@@ -15,6 +15,7 @@
 - `system_to_user` 语义：开（默认）= 发送前折叠，第一发就没有 system；关 = 首发原样带 system，403 后仍按三级兜底依次换兜底首行 / always 备选句、把 system 降级为独立 user、再用官方模板重试。`first_line_always` 需关闭 `system_to_user` 才看得到 system 首行改写效果。
 - 测试适配：`tests/always-mode-fallback.test.mjs` 的 always / blocked 用例显式传 `system_to_user: false`，并把「换句后仍 403」的预期改为继续降级 system→user；`tests/loader-model-support.test.mjs` 两条 blocked 用例预期改为「换兜底首行 → 仍 403 再降级 system→user」；`tests/fallback-cascade.test.mjs` 重写为 5 条覆盖默认折叠与四级链路；`tests/plugin-options.test.mjs` 选项键扩为 8 条。
 - 本地验证：`node --test` 312 项，284 通过，28 跳过，0 失败；`node scripts/check.mjs` 42 项通过，0 警告，0 失败。
+- 线上部署与复测（2027-01-01 22:52，服务器 103.143.231.105:3065）：GitHub `gelang520/magpie-marvis-2api-fix` main 推到 `6b54dee129e9`，公开仓库，Agent2API 安装结果为 `version: 0.5.11-fix7`，插件 22:52:19 就绪；线上选项 `first_line_always` / `first_line_fallback` / `first_line_sanitize` / `official_system_fallback` / `system_to_user` 为开，`qimei_fresh` 为关，`tools_pack` / `tools_bridge` 落盘为开。22:52:39 用纯 user、无 system、无 tools 的 `deepseek-v4.1-flash-official` 流式请求复测：插件按新逻辑先发送前折叠，上游 403，再补官方 Marvis system 模板重试，仍 403，日志 `403 非法请求 fallback=official_system_still_blocked body={"code":4100406,"msg":"非法请求"}`；宿主随后扇出到其余 11 个账号，被同签名 60 秒短路缓存本地吸收，未再放大上游请求。22:55 临时打开 `qimei_fresh` 每请求现申请 QIMEI36 复测，首发折叠与官方模板两次仍 403，随后恢复 `qimei_fresh=false`。`fdaf3b6d` 的出口代理 `182.44.28.14:12042` 连不上 `yybadaccess.3g.qq.com`，已改为直连（PATCH 200），12 个账号保持启用。结论：插件侧 0.5.12–0.5.16 的发送前折叠、请求闸门、工具打包 / 桥接、降预算与四级兜底均已上线生效，但上游对这批账号的设备指纹 / 出口 IP 风控仍在，纯 user 与官方模板都被 4100406 拒绝，需要零请求静置一段时间或更换出口网络后再单账号验证。
 
 ## 0.5.11-fix6 - 2027-01-01（社区修复版）
 
