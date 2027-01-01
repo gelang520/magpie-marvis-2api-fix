@@ -196,6 +196,19 @@ export const MODEL_ALIASES = Object.freeze(
  */
 export const FIRST_LINE_OPTION_KEY = "提示词首行替换"
 
+/**
+ * 插件选项里的第二个键：**固定 QIMEI36**（36 位 hex，留空 = 不用）。
+ *
+ * 和「提示词首行替换」写在同一个「选项」JSON 里：
+ *   { "提示词首行替换": "…", "固定QIMEI36": "0123456789abcdef0123456789abcdef0123" }
+ *
+ * 为什么要有它：Agent2API 这类 WebUI 宿主只认 `magpie.page` 之外的 `packs[].ui[]`，
+ * 侧栏不渲染插件自带的「Marvis」页（127.0.0.1:3439 的 /api/qimei 入口够不到），
+ * 「选项」就成了唯一能在面板里配置固定设备码的地方。它只顶「全局默认」那一格：
+ * 页面/文件里的按账号值 > 文件里的全局值 > 这里的值；`qimei_fresh` 打开时全部忽略。
+ */
+export const FIXED_QIMEI_OPTION_KEY = "固定QIMEI36"
+
 export const PLUGIN_OPTIONS = Object.freeze([
   Object.freeze({
     key: "first_line_sanitize",

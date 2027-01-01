@@ -1,3 +1,12 @@
+## 0.5.11-fix5 - 2027-01-01（社区修复版）
+
+- 修复无「Marvis」页的 WebUI 宿主（如 Agent2API 3.7.10）无法配置固定设备码的问题：插件钩子的「选项」JSON 新增 `固定QIMEI36` 键（同时兼容 `qimei36` / `QIMEI36` 别名），填 36 位十六进制即可作为全局默认 QIMEI36，留空或格式不合格时继续走原有文件 / 每请求申请路径。
+- 固定设备优先级明确为：`marvis-qimei36.json` 的账号级 `byOpenid[openid]` > 同一文件的全局 `qimei36` > 插件选项 `固定QIMEI36`；插件开关 `qimei_fresh` 打开时仍全部忽略、强制每请求新申请。`pairOf()` 负责用同源固定 QIMEI36 现签 uskey（504 字符），`loader.mjs` 在每次上游调用前把 `qimeiFixed` 传入 `llmHeaders()`。
+- `fingerprint.mjs` 导出 `normalizeQimei36()` 统一做去空白、转小写与 36 位 hex 校验；`fixedQimei36(openid, fallback)` 与 `pairOf(busInfo, guid, { fresh, fixed })` 增加 fallback / fixed 参数，旧调用方式保持兼容。
+- 线上故障定位（2027-01-01，服务器 103.143.231.105:3065，插件 0.5.11-fix4）：读回设置发现 `providerOptions.marvis.qimei_fresh=true`，同时 `qimei_fresh` 被打开且 12 个账号扇出，触发上游按设备指纹的 403 / 4100406「非法请求」。WebUI 无 Marvis 页，无法通过 3439 端口写固定设备码；本版把固定 QIMEI36 配置入口放进插件「选项」。
+- 新增 `tests/qimei-option.test.mjs` 5 条回归用例：QIMEI36 归一化与非法值忽略、选项 fallback 与文件 / 账号优先级、`pairOf` 同源 uskey 与 `fresh` 否决、选项对象与 JSON 字符串形态进入上游 `Ual-Access-MarvisExt` 请求头。
+- 本地验证：`node --test` 277 项，249 通过，28 跳过，0 失败；`node scripts/check.mjs` 42 项通过，0 警告，0 失败。
+
 ## 0.5.11-fix4 - 2027-01-01（社区修复版）
 
 - 403 诊断按实际兜底分支输出：`not_applicable`（请求里没有 system/developer 消息，没有首行可改写）不再套用「系统提示词首句被当成身份指纹」文案，改为说明这次拦截与首行无关、指向设备指纹 / 出口 IP 风控，并建议先停几分钟、在面板「Marvis QIMEI36」换一枚设备码或换网络出口；`retried_still_blocked`、`retried_system_to_user_still_blocked`、`system_to_user_failed` 各自附带已执行的兜底步骤与下一步排查方向。错误状态仍是 `403 content_filtered`，结尾的 `兜底：…` 字段格式不变。

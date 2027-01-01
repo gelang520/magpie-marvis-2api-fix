@@ -9,9 +9,9 @@
 // ⚠ 实测：把 UAL 签名头（md5 body+ts+accessKey+nonce）加到模型网关上是**错的** ——
 //   会从 403 风控变成 401 登录态过期。那套只用于 /v3/*。
 
-import { BASE_V1, DEFAULT_MODEL, DEFAULT_OUTPUT, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY, SERVED_BY_SLOT, IMAGE_SLOT, sameModelFamily, displayForFamily } from "../context.mjs"
+import { BASE_V1, DEFAULT_MODEL, DEFAULT_OUTPUT, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY, FIXED_QIMEI_OPTION_KEY, SERVED_BY_SLOT, IMAGE_SLOT, sameModelFamily, displayForFamily } from "../context.mjs"
 import { llmHeaders } from "../marvis/protocol.mjs"
-import { riskCooldownLeft, noteRiskCooldown, clearRiskCooldown } from "../marvis/fingerprint.mjs"
+import { riskCooldownLeft, noteRiskCooldown, clearRiskCooldown, normalizeQimei36 } from "../marvis/fingerprint.mjs"
 import { ImageError, generateImages } from "../marvis/image.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
@@ -156,6 +156,28 @@ function qimeiFreshOption(input) {
   } catch {
     return false
   }
+}
+
+/**
+ * 「固定QIMEI36」—— 写在插件「选项」JSON 里（和「提示词首行替换」同一个框）：
+ *   { "提示词首行替换": "…", "固定QIMEI36": "<36 位十六进制>" }
+ *
+ * Agent2API WebUI 不渲染 magpie.page（侧栏没有「Marvis」页），拿不到 3439 端口的
+ * /api/qimei，这个键就是那类宿主上配置固定设备码的入口（也可以在「选项」里直接改）。
+ * 只顶「全局默认」那一格：文件里按账号的值 > 文件里的全局值 > 这里的值；
+ * 留空或格式不对 → 空串，照旧走 文件 → 每请求新申请。`qimei_fresh` 打开时同文件值一样被忽略。
+ */
+function qimeiFixedOption(options) {
+  let opts = options
+  if (typeof opts === "string") {
+    try {
+      opts = JSON.parse(opts)
+    } catch {
+      opts = {}
+    }
+  }
+  const raw = opts?.[FIXED_QIMEI_OPTION_KEY] ?? opts?.qimei36 ?? opts?.QIMEI36
+  return normalizeQimei36(raw)
 }
 
 /** 上游的「精确串」黑名单（2026-12-28 实测，命中任意一条即 403 4100406） */
@@ -712,6 +734,7 @@ export function loaderHook(input, options = {}) {
             //   重试时 payload 里的 model 才是真正发出去的那个，归一也在这里一次做完。
             const requestMeta = requestIdentity(payload)
             requestMeta.qimeiFresh = qimeiFreshOption(input)
+            requestMeta.qimeiFixed = qimeiFixedOption(options)
             headers = await llmHeaders(creds, requestMeta)
           } catch (err) {
             throw new HeaderUnavailable(err?.message ?? String(err))

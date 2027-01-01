@@ -53,7 +53,9 @@ export async function marvisExt(acct, opts = {}) {
   })
   // 一次拿回 uskey 与**同源**的 qimei36：v4 出票桥按 bus_info 里的 originOpenID
   // 分配设备（有真机值共用，没有则每账号一台随机设备），分开取会拿到不同设备 → 4100404。
-  const pair = await pairOf(busInfo, acct.guid ?? "", { fresh: opts.qimeiFresh === true })
+  // fixed = 插件「选项」里的固定QIMEI36（WebUI 没有 Marvis 页时的配置入口），
+  // 只在文件里没有填 qimei36 时顶全局默认；fresh（qimei_fresh 开关）仍然一票否决。
+  const pair = await pairOf(busInfo, acct.guid ?? "", { fresh: opts.qimeiFresh === true, fixed: opts.qimeiFixed })
   const qimei = pair.qimei36 || ""
   const uskey = pair.uskey || uskeyOf(BUSINESS_ID, busInfo, acct.guid ?? "")
   return JSON.stringify({
@@ -75,7 +77,7 @@ export async function marvisExt(acct, opts = {}) {
  * 模型网关的完整请求头。
  *
  * @param {{ openid: string, accessToken: string, guid: string, loginType?: string }} acct
- * @param {{ scene?: string, agentTag?: string, conversationId?: string, responseId?: string }} [opts]
+ * @param {{ scene?: string, agentTag?: string, conversationId?: string, responseId?: string, qimeiFresh?: boolean, qimeiFixed?: string }} [opts]
  * @returns {Record<string, string>}
  */
 // 运行时能不能解 zstd —— Node 22.15+ 的 zlib 有 zstdDecompressSync；Node 18 没有。

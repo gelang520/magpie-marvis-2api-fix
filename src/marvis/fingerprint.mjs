@@ -93,20 +93,21 @@ export async function freshDevicePair(busInfo) {
 /**
  * 一次取回「uskey + 同源 qimei36」。
  *
- * 顺序：固定设备（面板页填了：账号单独 / 全局默认）→ 本地现申请一枚新 qimei →
+ * 顺序：固定设备（插件「选项」固定QIMEI36 / 面板页填的：账号单独 / 全局默认）→ 本地现申请一枚新 qimei →
  * （兜底）显式配了 MARVIS_USKEY_URL 的出票桥。
  * `opts.fresh === true`（插件开关 qimei_fresh）= 强制每请求新 qimei，忽略固定设备。
  *
  * @param {string} busInfo 含 originOpenID 的 bus_info
  * @param {string} guid    设备 guid
- * @param {{ fresh?: boolean }} [opts]
+ * @param {{ fresh?: boolean, fixed?: string }} [opts]  fixed = 插件「选项」里的固定QIMEI36（只顶全局默认那一格）
  * @returns {{ uskey: string, qimei36: string }}
  */
 export async function pairOf(busInfo, guid = "", opts = {}) {
   if (!busInfo) return { uskey: "", qimei36: "" }
 
-  // ⓿ 固定设备（面板「Marvis」页填的：账号单独 / 全局默认）
-  const fixed = opts.fresh === true ? "" : fixedQimei36(openidOfBusInfo(busInfo))
+  // ⓿ 固定设备：面板「Marvis」页 / 文件填的（账号单独 > 全局默认）
+  //    > 插件「选项」里的固定QIMEI36（WebUI 没有 Marvis 页时的全局默认）
+  const fixed = opts.fresh === true ? "" : fixedQimei36(openidOfBusInfo(busInfo), opts.fixed)
   if (fixed) {
     try {
       const uskey = mintUskey(fixed, busInfo)
@@ -125,7 +126,14 @@ export async function pairOf(busInfo, guid = "", opts = {}) {
 }
 
 const QIMEI_RE = /^[0-9a-f]{36}$/
-const normQ = (v) => {
+
+/**
+ * 归一化一枚 QIMEI36：去空白、转小写，必须是 36 位 hex；不合格返回空串。
+ * 文件里的值、插件「选项」里的固定QIMEI36 都走这一个校验。
+ * @param {unknown} v
+ * @returns {string}
+ */
+export function normalizeQimei36(v) {
   const q = String(v ?? "").trim().toLowerCase()
   return QIMEI_RE.test(q) ? q : ""
 }
@@ -140,11 +148,11 @@ function readQimeiFile() {
     const byOpenid = {}
     if (data && typeof data.byOpenid === "object" && data.byOpenid) {
       for (const [k, v] of Object.entries(data.byOpenid)) {
-        const q = normQ(v)
+        const q = normalizeQimei36(v)
         if (k && q) byOpenid[String(k).toLowerCase()] = q
       }
     }
-    return { qimei36: normQ(data?.qimei36), byOpenid }
+    return { qimei36: normalizeQimei36(data?.qimei36), byOpenid }
   } catch {
     return { qimei36: "", byOpenid: {} }
   }
@@ -162,16 +170,18 @@ function writeQimeiFile(data) {
 /**
  * 固定设备 qimei36（按账号优先）：
  *   byOpenid[openid]（账号级单独设的） > 面板保存的全局 qimei36
+ *   > fallback（插件「选项」里的「固定QIMEI36」；WebUI 不渲染 Marvis 页时的全局默认入口）
  * 都没有 → 空串（走每请求新申请）。
  * （0.4.22 起去掉了 MARVIS_QIMEI36 环境变量：全局/按账号/随机三选一就够了）
  * @param {string} [openid]
+ * @param {unknown} [fallback]
  * @returns {string}
  */
-export function fixedQimei36(openid = "") {
+export function fixedQimei36(openid = "", fallback = "") {
   const id = String(openid || "").trim().toLowerCase()
   const data = readQimeiFile()
   if (id && data.byOpenid[id]) return data.byOpenid[id]
-  return data.qimei36
+  return data.qimei36 || normalizeQimei36(fallback)
 }
 
 /** 面板页「Marvis QIMEI36」保存的那枚：<magpie 配置目录>/marvis-qimei36.json */
