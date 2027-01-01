@@ -1,5 +1,6 @@
 // 官方 system 兜底：把请求里的 system 类内容收拢成一条以官方模板开头的 system；
 // 没有 system 的纯 user 请求也要在最前面补一条官方 system。
+// issue #47：所有 system 类内容收拢成一条官方开头（原实现只改第一条）
 import test from "node:test"
 import assert from "node:assert/strict"
 

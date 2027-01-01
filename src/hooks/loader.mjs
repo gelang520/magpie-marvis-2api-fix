@@ -9,13 +9,17 @@
 // ⚠ 实测：把 UAL 签名头（md5 body+ts+accessKey+nonce）加到模型网关上是**错的** ——
 //   会从 403 风控变成 401 登录态过期。那套只用于 /v3/*。
 
-import { BASE_V1, DEFAULT_MODEL, DEFAULT_OUTPUT, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY, FIXED_QIMEI_OPTION_KEY, SERVED_BY_SLOT, IMAGE_SLOT, sameModelFamily, displayForFamily } from "../context.mjs"
+import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY, FIXED_QIMEI_OPTION_KEY, SERVED_BY_SLOT, IMAGE_SLOT, sameModelFamily, displayForFamily } from "../context.mjs"
 import { llmHeaders } from "../marvis/protocol.mjs"
-import { riskCooldownLeft, noteRiskCooldown, clearRiskCooldown, normalizeQimei36 } from "../marvis/fingerprint.mjs"
+import { normalizeQimei36 } from "../marvis/fingerprint.mjs"
+import { packTools, unpackToolCallsInJson, createUnpackStream, repackHistory, PACK_THRESHOLD } from "../marvis/tool-pack.mjs"
+import { buildToolBridgeBody, wrapBridgedResponse } from "../marvis/tool-bridge.mjs"
+import { gate as requestGate } from "../marvis/request-gate.mjs"
 import { ImageError, generateImages } from "../marvis/image.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
 import { OFFICIAL_SYSTEM_FALLBACK } from "../marvis/official-system.mjs"
+
 
 /**
  * 上游说「模型不行」的信号 —— 只收**模型级**的，映射成 404（搁置这个模型，不打死账号）。
@@ -60,7 +64,7 @@ const AUTH_EXPIRED = /4100403|登录态过期|未登录/
  * ⚠ 不要把「改哪一句」写死成唯一修法：不同客户端首句不同（issue #38 的 ZCode 提示词不可配置，
  *   用户侧根本没有可改的地方），写死一家会在别家命中时把人带偏。
  */
-/** 403 同签名短路缓存（body hash → { at, fallback }），issue #32：客户端会把同一份内容重打几十次 */
+/** 403 同签名短路缓存（body hash → 时间戳），issue #32：客户端会把同一份内容重打几十次 */
 const BLOCKED_SIG_TTL_MS = 60_000
 const blockedSignatures = new Map()
 const loggedSigs = new Set()
@@ -147,27 +151,20 @@ function contentFilterHint(fallback, hadSystem = true) {
   return CONTENT_FILTER_HINT
 }
 
-// ── 首行兜底（插件选项 firstLine）────────────────────────────────────
-//
-// 为什么要有它：上游拦的是「system 首行里的身份词对」，而**哪句能过一直在变** ——
-// 我们把一句句首行加进白名单，换来的是它们很快也被拦。所以不再替用户猜：
-// 首行由用户自己写（选项「提示词首行替换」），插件只负责把它写进去。
-// 兜底句不含任何 agent 产品名（`You are Marvis, Tencent's AI assistant.` 实测 200），
-// 它能过；代价是模型不知道自己是哪个客户端，所以**默认只在被拦之后才用**（mode=blocked）。
-//
-// 两个开关由 **magpie 渲染在供应商卡片里**（`auth.options`，见 context.mjs 的 PLUGIN_OPTIONS），
-// 用户在编辑器里点 Off/On 即生效，插件用 `input.magpie.option("marvis", key)` 读，
-// **不用重启**（magpie 每次调用都现读）：
-//
-//   first_line_fallback（默认开）被拦时换兜底句重试一次 → blocked
-//   first_line_always  （默认关）每个请求都换首行        → always
-//   两个都关                                            → off（一个字节都不改）
-//
-// 首行文本来自插件选项的 JSON，**就一个键**（`magpie.options` = `{"text": "…"}`）：
-// 设置 → 插件 → 本插件那一行的「选项」框里直接改那句话。只留一个键是有意的 ——
-// 那个框是 magpie 的通用 JSON 编辑器（值必须是对象，写字符串会被拒），键越少越好改。
-// 老版本存下的 `{ "firstLine": { "text": "…", "mode": "…" } }` 仍然读。
-// 留空 = 内置兜底句。整行替换：只换 system 消息的第一行，第二行起原样。
+/**
+ * 折叠后垫在最前面的常量说明行（0.5.12）。
+ * 目的只有一个：把原 system 的第一句顶到第二行——万一上游把「首行黑名单」从 system
+ * 扩到任何消息的首行，这一行能挡住。它本身不含任何指令语气，也不随请求变化（不影响缓存）。
+ */
+export const DEEPEN_PREFIX = "（以下为本次会话的设定与背景信息）\n"
+
+/**
+ * 把请求里的 system / developer 折成最前面一条独立 user 消息（0.5.12 起的默认路径）。
+ * 与 403 后的第三级兜底是同一个函数，只是多垫一行 DEEPEN_PREFIX。
+ */
+export function foldSystemToUser(json) {
+  return systemToUserBody(json, DEEPEN_PREFIX)
+}
 
 /**
  * 设备 qimei 模式开关（`qimei_fresh`，默认关）：
@@ -234,17 +231,11 @@ const FALLBACK_FIRST_LINE_2 = "你是一位乐于助人的AI助手，请遵循�
 /** 供测试断言用：第一句（清洗）/ 第二句（403 兜底） */
 export const FIRST_LINE_TEXTS = Object.freeze({ sanitize: FALLBACK_FIRST_LINE, retry: FALLBACK_FIRST_LINE_2 })
 
-
 /**
  * 读一次「首行改写」配置。
  *
- * 开关从 magpie 现读（`input.magpie.option(provider, key)`，用户点一下就到，不用重启）；
- * 文本从插件选项的 JSON 读（`magpie.options.firstLine.text`）。任何形状不对的值都退回默认
- * （fallback 开 + 内置兜底句），绝不因为配置写错而让请求失败。
- *
- * @param {unknown} input   magpie 给插件的 input（`input.magpie.option` 在里面）
- * @param {unknown} options 插件选项（设置页那个 JSON）
- * @returns {{ mode: "off" | "blocked" | "always", text: string }}
+ * 开关从 magpie 现读（input.magpie.option(provider, key)）；文本从插件选项 JSON 读。
+ * 任何形状不对的值都退回默认（fallback 开 + 内置兜底句），配置写错也不会让请求失败。
  */
 function firstLineOption(input, options) {
   let opts = options
@@ -255,8 +246,6 @@ function firstLineOption(input, options) {
       opts = {}
     }
   }
-  // 新形状：{"提示词首行替换": "…"}（键名就是给人看的字段名）；
-  // 0.2.50 用的是 {"text": "…"}，0.2.49 及以前是 {"firstLine": {"text": "…"}} —— 都还读
   const raw =
     typeof opts?.[FIRST_LINE_OPTION_KEY] === "string"
       ? { text: opts[FIRST_LINE_OPTION_KEY] }
@@ -267,7 +256,6 @@ function firstLineOption(input, options) {
     typeof raw?.text === "string" && raw.text.trim()
       ? raw.text.trim().replace(/\s*\n\s*/g, " ")
       : FALLBACK_FIRST_LINE
-  // 开关：用户的值 → 插件默认。读不到（老 magpie / 抛错）就当默认
   const switched = (key, fallback) => {
     try {
       const v = input?.magpie?.option?.(PROVIDER, key)
@@ -281,10 +269,11 @@ function firstLineOption(input, options) {
   const sanitize = switched("first_line_sanitize", true)
   const systemToUser = switched("system_to_user", true)
   const officialFallback = switched("official_system_fallback", true)
+  const toolsPack = switched("tools_pack", true)
+  const toolsBridge = switched("tools_bridge", true)
   const mode = always ? "always" : blocked ? "blocked" : "off"
-  // 403 重试用「另一句」：用户自定义了就用用户那句（保持可控），否则用内置第二句
   const retryText = text === FALLBACK_FIRST_LINE ? FALLBACK_FIRST_LINE_2 : text
-  return { mode, text, retryText, sanitize, systemToUser, officialFallback, fallback: blocked }
+  return { mode, text, retryText, sanitize, systemToUser, officialFallback, toolsPack, toolsBridge, fallback: blocked }
 }
 
 /**
@@ -438,47 +427,8 @@ function sanitizeBlockedFirstLine(json, text) {
 }
 
 /**
- * 第三级兜底：把 system / developer / instructions / anthropic system 摘出来，
- * 变成**最前面一条独立的 user 消息**，再删掉原来的 system 类内容。
- * 上游连「任何 system 都不要」时用这条；代价是指令权重低于 system。
- */
-function systemToUserBody(json) {
-  if (!json || typeof json !== "object") return json
-  const textOf = (c) => {
-    if (typeof c === "string") return c
-    if (Array.isArray(c)) return c.map((b) => (b && typeof b.text === "string" ? b.text : typeof b === "string" ? b : "")).join("\n")
-    if (c && typeof c.text === "string") return c.text
-    return ""
-  }
-  const parts = []
-  const rest = []
-  if (Array.isArray(json.messages)) {
-    for (const m of json.messages) {
-      const role = m && typeof m === "object" ? m.role : undefined
-      if (role === "system" || role === "developer") {
-        const t = textOf(m.content).trim()
-        if (t) parts.push(t)
-        continue
-      }
-      rest.push(m)
-    }
-  }
-  const top = [textOf(json.instructions).trim(), textOf(json.system).trim()].filter(Boolean)
-  parts.push(...top)
-  if (!parts.length && rest.length === (json.messages || []).length) return json
-
-  const out = { ...json }
-  if (Array.isArray(json.messages)) out.messages = [{ role: "user", content: parts.join("\n\n") }, ...rest]
-  delete out.instructions
-  delete out.system
-  return out
-}
-
-/**
- * 第四级兜底（移植自上游 0.5.13）：折叠成纯 user 仍被 403 拒时，
- * 用官方 Marvis system 模板重试一次。官方模板自带 Marvis 身份，会覆盖调用方人格；
- * 只在前面兜底全部失败时启用。把所有 system/developer/instructions/top-level system
- * 收拢成一条以官方模板开头的 system，避免残留第二条非官方 system 继续触发 403。
+ * 0.5.13 官方 system 兜底：把官方模板放进 system（官方原文 + 追加原 system 内容）。
+ * 上游只认「system 以官方模板逐字开头」（实测改一个字就 403，追加允许）。
  */
 export function withOfficialSystemFallback(json, official = OFFICIAL_SYSTEM_FALLBACK) {
   if (!json || typeof json !== "object") return json
@@ -489,6 +439,8 @@ export function withOfficialSystemFallback(json, official = OFFICIAL_SYSTEM_FALL
     return ""
   }
   const joinText = (t) => (t && t.trim() ? `${official}\n\n${t}` : official)
+  // issue #47：原实现只改第一条 system/developer，第二条 system 或顶层 system/instructions 会残留
+  // → 折完官方模板后仍然带着一条非官方 system，照样 403。现在把所有 system 类文本收拢成**一条**。
   const parts = []
   const rest = []
   if (Array.isArray(json.messages)) {
@@ -516,6 +468,88 @@ export function withOfficialSystemFallback(json, official = OFFICIAL_SYSTEM_FALL
     if (json.system !== undefined) out.system = joinText(textOf(json.system))
     if (json.instructions !== undefined) out.instructions = joinText(textOf(json.instructions))
   }
+  return out
+}
+
+
+// ── 上下文超限（3000100）时降输出预算重试（0.5.13）────────────────────────────
+// 上游拒的是「输入 + 输出预算 > 模型上下文容量」。输入改不了，但输出预算（max_tokens /
+// max_completion_tokens）可以砍一半再发一次——长对话临界的请求能这样救回来。
+// 上限 8192：实测 99.9% 的回答用不到这么多（p99.9≈7.5k）。可用 MARVIS_CTX_RETRY_MAX_OUTPUT 覆盖。
+const CONTEXT_OVERFLOW_RX =
+  /3000100|max\s*input\s*token|context\s*(?:window|capacity|length|limit|overflow)|input\s+(?:is\s+)?too\s+long/i
+const OUTPUT_BUDGET_FIELDS = ["max_tokens", "max_completion_tokens"]
+const MIN_RETRY_OUTPUT_BUDGET = 1024
+
+function contextOverflowCap() {
+  const n = Number(process.env.MARVIS_CTX_RETRY_MAX_OUTPUT)
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 8192
+}
+
+export function looksLikeContextOverflow(text) {
+  return CONTEXT_OVERFLOW_RX.test(String(text || ""))
+}
+
+/** 复制一份请求体，把显式给出的输出预算降到 min(上限, 当前值/2)；没得降就返回 null */
+export function withReducedOutputBudget(json) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return null
+  let next = null
+  for (const field of OUTPUT_BUDGET_FIELDS) {
+    const raw = json[field]
+    const value = typeof raw === "number" ? raw : (typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN)
+    if (!Number.isFinite(value) || value <= 0) continue
+    const target = Math.max(MIN_RETRY_OUTPUT_BUDGET, Math.min(contextOverflowCap(), Math.floor(value / 2)))
+    if (target >= value) continue
+    next = next || { ...json }
+    next[field] = target
+  }
+  return next
+}
+
+function systemToUserBody(json, prefix = "") {
+  if (!json || typeof json !== "object") return json
+  const textOf = (c) => {
+    if (typeof c === "string") return c
+    if (Array.isArray(c)) return c.map((b) => (b && typeof b.text === "string" ? b.text : typeof b === "string" ? b : "")).join("\n")
+    if (c && typeof c.text === "string") return c.text
+    return ""
+  }
+  const parts = []
+  const rest = []
+  if (Array.isArray(json.messages)) {
+    for (const m of json.messages) {
+      const role = m && typeof m === "object" ? m.role : undefined
+      if (role === "system" || role === "developer") {
+        const t = textOf(m.content).trim()
+        if (t) parts.push(t)
+        continue
+      }
+      rest.push(m)
+    }
+  }
+  const top = [textOf(json.instructions).trim(), textOf(json.system).trim()].filter(Boolean)
+  parts.push(...top)
+  if (!parts.length && rest.length === (json.messages || []).length) return json
+
+  const content = prefix + parts.join("\n\n")
+  const out = { ...json }
+  if (Array.isArray(json.input)) {
+    // Responses 协议：instructions 折成 input 最前的一条 user 消息
+    out.input = [{ role: "user", content: [{ type: "input_text", text: content }] }, ...json.input]
+  } else if (typeof json.input === "string") {
+    // input 是裸字符串的形态：包成一条 user 消息再拼
+    out.input = [
+      { role: "user", content: [{ type: "input_text", text: content }] },
+      { role: "user", content: json.input },
+    ]
+  } else if (Array.isArray(json.messages)) {
+    out.messages = [{ role: "user", content }, ...rest]
+  } else {
+    // 只有顶层 system/instructions、没有消息数组的畸形体：无法折叠，原样返回（留给 403 路径）
+    return json
+  }
+  delete out.instructions
+  delete out.system
   return out
 }
 
@@ -551,6 +585,7 @@ function firstLineInBody(json) {
 }
 
 
+
 /**
  * 构造一个错误 Response。
  * @param {number} status
@@ -566,48 +601,6 @@ function errorResponse(status, code, message, headers = {}) {
     status,
     headers: { "content-type": "application/json", ...headers },
   })
-}
-
-const MIN_CONTEXT_RETRY_OUTPUT = 1_024
-const OUTPUT_BUDGET_FIELDS = ["max_tokens", "max_completion_tokens"]
-
-/** 上游上下文容量错误的业务码和常见文案。 */
-function isContextOverflowText(text) {
-  return /3000100|max\s*input\s*token|context\s*(?:window|capacity|length|limit|overflow)|input\s+(?:is\s+)?too\s+long/i.test(String(text || ""))
-}
-
-/**
- * 复制请求体并把显式输出预算降到更保守的值。
- * 返回 null 表示请求体没有可降低的预算，或已经低于最小重试值。
- */
-function reducedOutputBudgetBody(json) {
-  if (!json || typeof json !== "object" || Array.isArray(json)) return null
-  let next = null
-  for (const field of OUTPUT_BUDGET_FIELDS) {
-    const raw = json[field]
-    const value = typeof raw === "number"
-      ? raw
-      : typeof raw === "string" && raw.trim() !== ""
-        ? Number(raw)
-        : NaN
-    if (!Number.isFinite(value) || value <= 0) continue
-    const target = Math.max(MIN_CONTEXT_RETRY_OUTPUT, Math.min(DEFAULT_OUTPUT, Math.floor(value / 2)))
-    if (target >= value) continue
-    next ??= { ...json }
-    next[field] = target
-  }
-  return next
-}
-
-function contextOverflowResponse(text, retried) {
-  return errorResponse(
-    502,
-    "context_overflow",
-    "Marvis 这一发拒收：输入历史与输出预算合计超过模型上下文容量；"
-      + (retried ? "已自动降低输出预算重试，但仍被拒收；" : "请求没有可再降低的输出预算；")
-      + "请缩短历史消息或调小 max_tokens / max_completion_tokens。"
-      + "已交给宿主换下一个 provider。原始返回：" + String(text || "").slice(0, 200),
-  )
 }
 
 /**
@@ -719,6 +712,9 @@ function systemFirstLineOf(bodyString) {
   return firstLineInBody(json)
 }
 
+
+
+
 // ⚠ 不要用 TABLE（`DISPLAY_BY_SLOT`）当准入集合。
 //   TABLE 是**对外展示目录**，不是「上游可用集合」：`app-auto` / `file-auto` /
 //   `computer-auto` / `browser-auto` 这类旧真实槽位不在 TABLE 里，上游却仍然 200。
@@ -796,6 +792,14 @@ export function loaderHook(input, options = {}) {
          * 403 兜底重试若复用上一次的 uskey，会直接撞风控（`risk_blocked`），
          * 看起来像另一个故障，排查时会被带偏。
          */
+        // 设备级请求闸门（0.5.13）：同一设备最多 2 个在飞、5 秒内最多 2 次发起，超出排队 10 秒。
+        const gateKey = creds.guid || creds.openid
+        try {
+          await requestGate.take(gateKey)
+        } catch {
+          return errorResponse(429, "request_busy", "同一设备的请求排队超时，请稍后再试或切换账号。", { "retry-after": "3" })
+        }
+        try {
         const callUpstream = async (payload) => {
           let headers
           try {
@@ -890,6 +894,14 @@ export function loaderHook(input, options = {}) {
             text.replace(familyRe, (whole, found) =>
               shouldEcho(found) ? `"model":${JSON.stringify(model)}` : whole,
             )
+          // issue #43：上游 SSE 的 `data: [DONE]` 后面没有换行（正常的 OpenAI 流是 `\n\n`），
+          // 原样透传后 okhttp-sse 等客户端收尾会报 `byteCount < 0: -1`。
+          // 在这个结尾处把它补成完整事件（"\n\n"）再放出去。
+          const ensureDoneTerminated = (text) => {
+            if (!/(?:^|\n)data:\s*\[DONE\][ \t]*\n?$/.test(text)) return text
+            if (text.endsWith("\n\n")) return text
+            return text.endsWith("\n") ? text + "\n" : text + "\n\n"
+          }
           let carry = ""
           const stream = new TransformStream({
             transform(chunk, ctrl) {
@@ -898,11 +910,11 @@ export function loaderHook(input, options = {}) {
               if (cut < 0) return
               const done = carry.slice(0, cut + 1)
               carry = carry.slice(cut + 1)
-              ctrl.enqueue(enc.encode(patch(done)))
+              ctrl.enqueue(enc.encode(ensureDoneTerminated(patch(done))))
             },
             flush(ctrl) {
               carry += dec.decode()
-              if (carry) ctrl.enqueue(enc.encode(patch(carry)))
+              if (carry) ctrl.enqueue(enc.encode(ensureDoneTerminated(patch(carry))))
             },
           })
           return new Response(res.body.pipeThrough(stream), {
@@ -913,32 +925,13 @@ export function loaderHook(input, options = {}) {
         }
 
         /**
-         * 403 兜底：把首行换成兜底句，**重试一次**。
-         * 成功返回规范化后的响应；失败返回 null（落回统一诊断，不把第二次的错误文本当结果）。
-         */
-        const retryWithFallbackFirstLine = async (json, text2) => {
-          const next = withFirstLineInBody(json, text2 || firstLine.text)
-          if (next === json) return null // 三处都找不到 system 文本，无从下手
-          try {
-            const retry = await callUpstream(JSON.stringify(next))
-            if (process.env.MARVIS_DEBUG_RETRY === "1" && !retry.ok) {
-              const bt = await retry.clone().text().catch(() => "")
-              try { console.error("[marvis][retry] status=" + retry.status + " model=" + JSON.parse(JSON.stringify(json)).model + " body=" + bt.slice(0, 120)) } catch {}
-            }
-            return retry.ok ? normalizeStreaming(retry) : null
-          } catch {
-            return null
-          }
-        }
-
-        /**
          * 成功响应的统一收尾：回显展示名 + 写 `x-marvis-actual-model` + 打一行诊断日志。
          *
          * ⚠ 所有「把上游响应交给宿主」的出口都必须走这里 —— 包括 **403 兜底重试成功** 那条
          * （issue #34：dsh 那批请求正好走的重试分支，之前直接 `return retried`，
          * 既不改写也不打日志，宿主拿上游原名一比就标 swapped）。
          */
-        const finalizeResponse = (res) => {
+        const finalizeResponse = async (res) => {
           if (!res || !res.ok) return res
           const wire = (requestJson && typeof requestJson.model === "string" && requestJson.model) || null
           const shown = wire ? (DISPLAY_BY_SLOT[wire] ?? canonicalModelId(wire)) : null
@@ -952,7 +945,25 @@ export function loaderHook(input, options = {}) {
               )
             } catch { /* 没有 console 就算了 */ }
           }
-          const out = echoRequestedModel(normalizeStreaming(res), shown || wire, wire || "")
+          let out = echoRequestedModel(normalizeStreaming(res), shown || wire, wire || "")
+          if (packedThisRequest) {
+            // issue #45 响应侧拆包：别名 tool_call（invoke_mcp_tool）→ 原工具名 + 原参数
+            try {
+              const ct = out.headers.get("content-type") ?? ""
+              if (/event-stream/i.test(ct) && out.body) {
+                out = new Response(out.body.pipeThrough(createUnpackStream()), {
+                  status: out.status, statusText: out.statusText, headers: out.headers,
+                })
+              } else {
+                const raw = await out.text()
+                let parsed = null
+                try { parsed = JSON.parse(raw) } catch { /* 不是 JSON 原样放回 */ }
+                out = parsed && unpackToolCallsInJson(parsed)
+                  ? new Response(JSON.stringify(parsed), { status: out.status, statusText: out.statusText, headers: out.headers })
+                  : new Response(raw, { status: out.status, statusText: out.statusText, headers: out.headers })
+              }
+            } catch { /* 拆包失败不影响主流程：按原样返回 */ }
+          }
           const sameFamily = Boolean(actualModel && wire) && sameModelFamily(actualModel, wire)
           const familyDisplay = sameFamily ? displayForFamily(actualModel) : null
           const shownActual = actualModel
@@ -995,13 +1006,19 @@ export function loaderHook(input, options = {}) {
         const originalBody = typeof body === "string" ? body : ""
         /** @type {string | null} 命中「明确不可用」名单的模型 ID */
         let unavailableModel = null
-        /** 请求体里的 system 首行 —— 403 兜底重试拿它比「是不是已经是用户那句」 */
-        let systemFirstLine = ""
         /** 解析后的请求体 —— 403 兜底重试要用它重建 body */
         let requestJson = null
+        /** 本次请求是否把 tools 打包成了 [1 原生 + 1 别名]（issue #45 的 tools ≥3 → 403） */
+        let packedThisRequest = false
+        /** 归一后的原始工具列表（打包前）—— 403 时文本桥接要用它写工具说明 */
+        let originalTools = null
+        /** 未改动过的原始请求体（0.5.13 官方 system 兜底重试用） */
+        let originalJson = null
+        /** 原始 system 首行（403 兜底链判断是否已换过句） */
+        let systemFirstLine = ""
+        /** 本次请求是否在本地做过首行黑名单清洗 */
+        let firstLineCleaned = false
         if (typeof body === "string") {
-          // 只做标记，不改 body —— 命中与否只影响错误文案
-          systemFirstLine = systemFirstLineOf(originalBody)
           let json = null
           try {
             json = JSON.parse(body)
@@ -1010,11 +1027,11 @@ export function loaderHook(input, options = {}) {
           }
           if (json && typeof json === "object") {
             requestJson = json
+            try { originalJson = JSON.parse(JSON.stringify(json)) } catch { originalJson = json }
+            systemFirstLine = systemFirstLineOf(originalBody)
             let changed = false
-            let firstLineCleaned = false
             const canonical = canonicalModelId(json.model)
             if (canonical === IMAGE_SLOT) {
-              // 图像生成模型不能当对话模型用：本地 404（模型级错误，不打死账号）。
               return errorResponse(404, "model_unavailable", `${IMAGE_SLOT} 是图像生成模型：请在 magpie 的「图像生成」里选它，不要用于对话。`)
             }
             if (canonical !== json.model) {
@@ -1022,20 +1039,25 @@ export function loaderHook(input, options = {}) {
               changed = true
             }
             if (hasModelId(json.model) && isUnavailableModel(json.model)) {
-              // 明确不可用名单（0.4.0 起 6 个 4130001 槽位）：本地挡掉，不出网、不 fallback。
               unavailableModel = String(json.model)
             }
             if (unavailableModel === null) {
-              // Marvis 要求每个工具 parameters 显式 type:"object"；
-              // DSH 的部分工具省略了它，缺一个就 400 invalid parameter。
               const tools = normalizeTools(json.tools)
               if (tools !== json.tools) {
                 json.tools = tools
                 changed = true
               }
+              if (Array.isArray(json.tools) && json.tools.length > 0) originalTools = json.tools.slice()
+              if (firstLine.toolsPack !== false && Array.isArray(json.tools) && json.tools.length >= PACK_THRESHOLD) {
+                const packed = packTools(json.tools)
+                if (packed.packed) {
+                  json.tools = packed.tools
+                  packedThisRequest = true
+                  changed = true
+                  if (repackHistory(json, packed.packedNames)) changed = true
+                }
+              }
               try {
-                // 图片 URL / 裸 base64 / Anthropic image 显式归一为 data URI；
-                // 转换不了就本地 400，不再静默丢图或把无效输入交给上游。
                 const messages = await normalizeMessages(json.messages)
                 if (messages !== json.messages) {
                   json.messages = messages
@@ -1047,34 +1069,45 @@ export function loaderHook(input, options = {}) {
                 }
                 throw err
               }
-              // ① 主动清洗：首行命中上游黑名单就换掉（不等 403），默认开
-              if (firstLine.sanitize !== false && firstLine.mode !== "always") {
+              // 本地首行清洗只在「不会做发送前折叠」时执行：默认折叠会把原 system 顶到
+              // DEEPEN_PREFIX 之后并完整保留内容，此时不改写用户原文。
+              if (
+                firstLine.sanitize !== false &&
+                firstLine.mode !== "always" &&
+                firstLine.systemToUser === false
+              ) {
                 const cleaned = sanitizeBlockedFirstLine(json, firstLine.text)
                 if (cleaned !== json) {
                   json = cleaned
+                  requestJson = cleaned
                   changed = true
                   firstLineCleaned = true
-                  // 已经换成兜底句了 —— 403 分支别再多打一次「首行重试」
                   systemFirstLine = firstLine.text
                 }
               }
-              // ② mode=always：用户明确要求「每个请求都换成我填的那句」
               if (firstLine.mode === "always") {
-                const forced = withFirstLineInBody(json, firstLine.text)
-                if (forced !== json) {
-                  json = forced
+                const next = withFirstLineInBody(json, firstLine.text)
+                if (next !== json) {
+                  json = next
+                  requestJson = next
                   changed = true
+                  systemFirstLine = firstLine.text
                 }
               }
             }
-            if (firstLineCleaned) {
-              const sig = hashText(body)
-              if (!loggedSigs.has(sig)) {
-                loggedSigs.add(sig)
-                console.log("[marvis] 首行命中上游黑名单，已本地替换为通用句（未发 403 请求）")
+            // ③ 0.5.12：发送前就把 system 折成 user（默认路径）。
+            if (firstLine.systemToUser !== false && unavailableModel === null) {
+              const folded = foldSystemToUser(json)
+              if (folded !== json) {
+                json = folded
+                requestJson = folded
+                changed = true
               }
             }
             if (changed) body = JSON.stringify(json)
+            if (firstLineCleaned) {
+              try { console.error("[marvis] 首行命中上游黑名单，已本地替换为通用句（未发 403 请求）") } catch {}
+            }
           }
         }
 
@@ -1083,38 +1116,20 @@ export function loaderHook(input, options = {}) {
           return modelUnavailableResponse(unavailableModel)
         }
 
-        // 设备级本地冷却：4100404 之后的一段时间里不再向 Marvis 上游发请求（越打越狠），
-        // 直接 429 + Retry-After 让宿主换号/等。冷却梯子见 fingerprint.mjs 的注释。
-        const coolLeft = riskCooldownLeft(creds.openid)
-        if (coolLeft > 0) {
-          const secs = Math.max(1, Math.ceil(coolLeft / 1000))
-          return errorResponse(
-            429,
-            "risk_blocked",
-            `上游风控拦截（4100404）后的本地冷却中，还有约 ${Math.ceil(coolLeft / 60000)} 分钟`
-              + "（冷却期内不再向 Marvis 上游发请求）。已交给宿主换下一个账号或稍后再试。",
-            { "retry-after": String(secs) },
-          )
-        }
-
         // 同签名 60 秒内已被判 403 content_filter：本地直接回，不再打上游（issue #32 的 33 连打）
         const blockSig = `${body ? String(body).length : 0}:${hashText(originalBody || body || "")}`
         if (blockSigEnabled()) {
           const nowMs = Date.now()
-          for (const [k, entry] of blockedSignatures) {
-            const at = typeof entry === "number" ? entry : entry?.at
-            if (!Number.isFinite(at) || nowMs - at > BLOCKED_SIG_TTL_MS) blockedSignatures.delete(k)
-          }
+          for (const [k, v] of blockedSignatures) if (nowMs - (v?.at ?? v) > BLOCKED_SIG_TTL_MS) blockedSignatures.delete(k)
           const cached = blockedSignatures.get(blockSig)
           if (cached) {
-            const lastFallback = typeof cached === "string" ? "unknown" : (cached.fallback || "unknown")
-            const cachedHadSystem = typeof cached === "string" ? true : cached.hadSystem !== false
+            const lastFallback = cached.fallback || "unknown"
+            const cachedHadSystem = cached.hadSystem !== false
             return errorResponse(
               403,
               "content_filtered",
               contentFilterHint(lastFallback, cachedHadSystem) +
-                `\n\n上游原文：（同一请求 60 秒内已被判 403，本地短路，未再请求上游；上次兜底：${lastFallback}）` +
-                "\n兜底：skipped",
+                `\n\n上游原文：（同一请求 60 秒内已被判 403，本地短路，未再请求上游；上次兜底：${lastFallback}）\n兜底：skipped`,
             )
           }
         }
@@ -1130,9 +1145,6 @@ export function loaderHook(input, options = {}) {
         }
 
         if (response.ok) {
-          try {
-            clearRiskCooldown(creds.openid)
-          } catch { /* 清计时失败不影响请求 */ }
           return finalizeResponse(response)
         }
 
@@ -1142,45 +1154,6 @@ export function loaderHook(input, options = {}) {
           text = await response.clone().text()
         } catch {
           /* 读不出来就按状态码判 */
-        }
-        // 输入和输出预算共用模型上下文容量。先把显式输出预算降一档重试一次，
-        // 只有第二次仍是上下文错误时才交给宿主换 provider；其它错误继续走统一分流。
-        if (isContextOverflowText(text)) {
-          let currentJson = requestJson
-          if (typeof body === "string") {
-            try {
-              const parsed = JSON.parse(body)
-              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) currentJson = parsed
-            } catch {
-              /* 下面按原始解析结果判断是否能重试 */
-            }
-          }
-          const reduced = reducedOutputBudgetBody(currentJson)
-          if (!reduced) return contextOverflowResponse(text, false)
-          body = JSON.stringify(reduced)
-          try {
-            response = await callUpstream(body)
-          } catch {
-            return contextOverflowResponse(text, true)
-          }
-          if (response.ok) {
-            try {
-              clearRiskCooldown(creds.openid)
-            } catch { /* 清计时失败不影响请求 */ }
-            try {
-              console.error(
-                "[marvis] context overflow 重试成功 output="
-                  + JSON.stringify(OUTPUT_BUDGET_FIELDS.map((field) => reduced[field]).filter((v) => v !== undefined)),
-              )
-            } catch {}
-            return finalizeResponse(response)
-          }
-          try {
-            text = await response.clone().text()
-          } catch {
-            text = ""
-          }
-          if (isContextOverflowText(text)) return contextOverflowResponse(text, true)
         }
 
         // 额度耗尽：上游 402 + 3000001「用户名下token不足」。
@@ -1205,17 +1178,8 @@ export function loaderHook(input, options = {}) {
           //   4xx 才会被当成「这个账号这次不行」，按路由换下一个账号。
           //   风控本身是设备/出口级的，换账号多半也没用，但至少不会连坐。
           //
-          // 0.4.2 起不再自动换设备：只记本地冷却。换设备/去留由用户在面板「Marvis QIMEI36」页决定
-          let rotatedNote = ""
-          /** @type {Record<string,string>} */
-          let riskHeaders = {}
-          try {
-            const cd = noteRiskCooldown(creds.openid)
-            if (cd.ms > 0) {
-              rotatedNote = `本地冷却 ${Math.round(cd.ms / 60000)} 分钟（期间不再向上游发请求）。如需换设备：到面板的「Marvis QIMEI36」页面换一枚（留空 = 每请求新申请）。`
-              riskHeaders = { "retry-after": String(Math.max(1, Math.ceil(cd.ms / 1000))) }
-            }
-          } catch { /* 冷却记录失败不影响这次的 429 */ }
+          // 0.5.13：不再做本地分级冷却（10→120 分钟）——冷却锁的是账号而风控是设备级，
+          //   上游恢复后本地还锁着；改由设备级闸门压并发 + 这里直接 fail-fast 429。
           return errorResponse(
             429,
             "risk_blocked",
@@ -1223,9 +1187,8 @@ export function loaderHook(input, options = {}) {
               + "不是登录失效、也不是密钥错。"
               + "偶发一次交给宿主重试即可；如果连续每次都是这句，说明这台机器或出口 IP 被盯上了 —— "
               + "停几分钟别并发打，或换个网络出口。同一设备上的多个账号会一起被拦，换账号无效。"
-              + rotatedNote
               + `原始返回：${text.slice(0, 300)}`,
-            riskHeaders,
+            { "retry-after": "3" },
           )
         }
         if (MODEL_ISSUE.test(text) || response.status === 404) {
@@ -1237,83 +1200,142 @@ export function loaderHook(input, options = {}) {
         //   而 403 + 这个组合目前只出现在内容过滤上（模型无权限是 400「无效模型id」）。
         //   宁可多给一句「进群」，也不要把人甩回宿主那句「API 密钥无效」。
         if (response.status === 403 && /非法请求|permission_error/i.test(text)) {
-          // 兜底：把 system/developer 首行换成**用户自己写的那句**（选项「提示词首行替换」；留空 = 内置兜底句）
-          // 重试一次。已经是那句就不白试（省一次请求，也不掩盖真问题）。
-          const rewritable = requestJson ? hasRewritableSystem(requestJson) : false
-          let fallback = rewritable ? "retried" : "not_applicable"
-          if (firstLine.mode === "blocked" && requestJson && rewritable && systemFirstLine !== firstLine.text && systemFirstLine !== firstLine.retryText) {
-            const retried = await retryWithFallbackFirstLine(requestJson, firstLine.retryText)
-            if (retried) {
-              // 重试成功也要留痕：否则「撞了 403 又重试成功」的请求在日志里完全看不见（issue #34）
-              try { console.error("[marvis] 403 重试成功 fallback=retried") } catch { /* 没有 console 就算了 */ }
-              return finalizeResponse(retried)
-            }
-            fallback = "retried_still_blocked"
-          }
-          if (firstLine.mode === "always" && firstLine.fallback && requestJson && rewritable) {
-            const alt = alternativeFirstLine(firstLine)
-            if (alt) {
-              const retried = await retryWithFallbackFirstLine(requestJson, alt)
-              if (retried) {
-                try { console.error("[marvis] 403 重试成功 fallback=retried") } catch { /* 没有 console 就算了 */ }
-                return finalizeResponse(retried)
-              }
-              fallback = "retried_still_blocked"
-            }
-          }
-          // 第三级：不管前面是“清洗后直接 403”还是“兜底重试仍 403”，都把 system 降级成独立 user 再试一次
-          if (firstLine.systemToUser !== false && requestJson) {
-            const converted = systemToUserBody(requestJson)
-            if (converted !== requestJson) {
+          const hadSystem = originalJson ? hasRewritableSystem(originalJson) : false
+          const sentHasSystem = requestJson ? hasRewritableSystem(requestJson) : false
+          let fallback = hadSystem ? "none" : "not_applicable"
+
+          // A. 0.5.16 工具文本桥接最优先：去掉 tools，把工具说明写进 user，响应侧还原 tool_calls
+          if (firstLine.toolsBridge !== false && Array.isArray(originalTools) && originalTools.length > 0 && (requestJson || originalJson)) {
+            const bridged = buildToolBridgeBody(requestJson || originalJson, originalTools, OFFICIAL_SYSTEM_FALLBACK)
+            if (bridged) {
               try {
-                const r2 = await callUpstream(JSON.stringify(converted))
+                const r2 = await callUpstream(JSON.stringify(bridged))
                 if (r2.ok) {
-                  try { console.error("[marvis] 403 降级 system→user 重试成功 fallback=retried_system_to_user") } catch {}
-                  return finalizeResponse(normalizeStreaming(r2))
+                  try {
+                    const wants = Boolean(requestJson && requestJson.stream === true)
+                    const wrapped = await wrapBridgedResponse(r2, wants, String(bridged.model || ""))
+                    try { console.error("[marvis] 403 工具文本桥接重试成功 fallback=tool_bridge") } catch {}
+                    return finalizeResponse(wrapped)
+                  } catch { fallback = "tool_bridge_parse_failed" }
+                } else {
+                  fallback = "tool_bridge_still_blocked"
+                  try { await r2.body?.cancel?.() } catch {}
                 }
-                fallback = "retried_system_to_user_still_blocked"
-              } catch { fallback = "system_to_user_failed" }
+              } catch { fallback = "tool_bridge_failed" }
             }
           }
-          // 第四级（上游 0.5.13 官方模板兜底）：折叠后仍 403，或请求本身就没有 system，
-          // 用逐字官方 system 模板重试一次。每次 callUpstream 都会现签新的 uskey。
-          if (firstLine.officialFallback && requestJson) {
-            const withOfficial = withOfficialSystemFallback(requestJson)
-            if (withOfficial !== requestJson) {
-              try {
-                const r3 = await callUpstream(JSON.stringify(withOfficial))
-                if (r3.ok) {
-                  try { console.error("[marvis] 403 官方 system 兜底重试成功 fallback=official_system") } catch {}
-                  return finalizeResponse(normalizeStreaming(r3))
-                }
+
+          // B. 首行三级链 + 官方模板第四级（仅在工具桥接未接手时）
+          if (fallback === "none" || fallback === "not_applicable") {
+            // ① blocked：换兜底首行重试一次
+            if (firstLine.mode === "blocked" && sentHasSystem && systemFirstLine !== firstLine.text && systemFirstLine !== firstLine.retryText) {
+              const next = withFirstLineInBody(requestJson, firstLine.retryText)
+              if (next !== requestJson) {
                 try {
-                  const t3 = await r3.clone().text().catch(() => "")
-                  if (t3) text = t3
+                  const r = await callUpstream(JSON.stringify(next))
+                  if (r.ok) {
+                    try { console.error("[marvis] 403 重试成功 fallback=retried") } catch {}
+                    return finalizeResponse(normalizeStreaming(r))
+                  }
                 } catch {}
-                fallback = "official_system_still_blocked"
-              } catch {
-                fallback = "official_system_failed"
+                fallback = "retried_still_blocked"
+              }
+            }
+            // ② always：自写首行被拦，换另一句通用首行再试
+            if (firstLine.mode === "always" && firstLine.fallback && sentHasSystem) {
+              const alt = alternativeFirstLine(firstLine)
+              if (alt) {
+                const next = withFirstLineInBody(requestJson, alt)
+                if (next !== requestJson) {
+                  try {
+                    const r = await callUpstream(JSON.stringify(next))
+                    if (r.ok) {
+                      try { console.error("[marvis] 403 重试成功 fallback=retried") } catch {}
+                      return finalizeResponse(normalizeStreaming(r))
+                    }
+                  } catch {}
+                  fallback = "retried_still_blocked"
+                }
+              }
+            }
+            // ③ system 降级为 user
+            if (requestJson) {
+              const converted = systemToUserBody(requestJson)
+              if (converted !== requestJson) {
+                try {
+                  const r2 = await callUpstream(JSON.stringify(converted))
+                  if (r2.ok) {
+                    try { console.error("[marvis] 403 降级 system→user 重试成功 fallback=retried_system_to_user") } catch {}
+                    return finalizeResponse(normalizeStreaming(r2))
+                  }
+                  fallback = "retried_system_to_user_still_blocked"
+                } catch { fallback = "system_to_user_failed" }
+              }
+            }
+            // ④ 官方 system 模板兜底（用未改动过的 originalJson）
+            if (firstLine.officialFallback && originalJson) {
+              const withOfficial = withOfficialSystemFallback(originalJson, OFFICIAL_SYSTEM_FALLBACK)
+              if (withOfficial !== originalJson) {
+                try {
+                  const r3 = await callUpstream(JSON.stringify(withOfficial))
+                  if (r3.ok) {
+                    try { console.error("[marvis] 403 官方 system 兜底重试成功 fallback=official_system") } catch {}
+                    return finalizeResponse(normalizeStreaming(r3))
+                  }
+                  try { const t3 = await r3.clone().text().catch(() => ""); if (t3) text = t3 } catch {}
+                  fallback = "official_system_still_blocked"
+                } catch { fallback = "official_system_failed" }
               }
             }
           }
-          // 记下签名：60 秒内同样的字节再来就直接本地短路（issue #32）
-          if (blockSigEnabled()) blockedSignatures.set(blockSig, { at: Date.now(), fallback, hadSystem: rewritable })
+          if (blockSigEnabled()) blockedSignatures.set(blockSig, { at: Date.now(), fallback, hadSystem })
           const upstreamSnippet = text.replace(/\s+/g, " ").slice(0, 200)
-          // 上游原文进 magpie 日志（同一签名 60 秒只打一次），issue #32 需要的"上游 body 前 300 字"
           if (blockSigEnabled() && !loggedSigs.has(blockSig)) {
             loggedSigs.add(blockSig)
             try { console.error(`[marvis] 403 非法请求 fallback=${fallback} body=${upstreamSnippet}`) } catch {}
           }
-          // MARVIS_403_RETRYABLE=1：把这类 403 当"临时状态"回 429 + Retry-After，让客户端退避重试而不是判死
           const retryable = process.env.MARVIS_403_RETRYABLE === "1" || process.env.MARVIS_403_RETRYABLE === "true"
           return errorResponse(
             retryable ? 429 : 403,
             retryable ? "content_filtered_retryable" : "content_filtered",
-            contentFilterHint(fallback, rewritable) +
+            contentFilterHint(fallback, hadSystem) +
               `\n\n上游原文：${upstreamSnippet}` +
               `\n兜底：${fallback}` +
               (retryable ? "\n（按 MARVIS_403_RETRYABLE 当作临时状态返回 429，建议 60 秒后重试）" : ""),
             retryable ? { "retry-after": "60" } : {},
+          )
+        }
+        // 上游「输入太长」：**必须转成 5xx**，否则宿主把它当客户端错误直接回给对话，
+        // 不会换下一家。实测同一份 49 万 tokens 的请求，上一发 200、这一发
+        // `400 max input token error`，说明上限是按后端节点浮动的，不是固定窗口 ——
+        // 所以正确的处理是「这家这发接不住，换一家」，而不是报错给用户。
+        if (looksLikeContextOverflow(text)) {
+          // 0.5.13：输入 + 输出预算超过上下文容量。先降输出预算重试一次（救临界的长对话）；
+          // 还是不行才 502 —— 宿主会换下一个 provider。
+          const srcJson = requestJson || originalJson
+          const reduced = srcJson ? withReducedOutputBudget(srcJson) : null
+          if (reduced) {
+            let r2 = null
+            try {
+              r2 = await callUpstream(JSON.stringify(reduced))
+            } catch {
+              r2 = null
+            }
+            if (r2 && r2.ok) {
+              try {
+                const cut = OUTPUT_BUDGET_FIELDS.filter((f) => reduced[f] !== undefined).map((f) => `${f}=${reduced[f]}`).join(" ")
+                console.error(`[marvis] 上下文超限（3000100）：降输出预算重试成功 ${cut}`)
+              } catch { /* 无 console */ }
+              return finalizeResponse(normalizeStreaming(r2))
+            }
+          }
+          return errorResponse(
+            502,
+            "context_overflow",
+            "Marvis 这一发拒收：输入历史 + 输出预算超过模型上下文容量（3000100 / max input token，上限按后端节点浮动）。"
+              + (reduced ? "已自动降低输出预算重试一次仍被拒；" : "请求里没有可再降低的输出预算；")
+              + "请缩短历史消息或调小 max_tokens / max_completion_tokens。"
+              + "已交给宿主换下一个 provider。原始返回：" + text.slice(0, 200),
           )
         }
         // 上游「瞬时不合法参数」：同一份报文换个账号/重发就 200。
@@ -1333,6 +1355,9 @@ export function loaderHook(input, options = {}) {
           status: response.status,
           headers: response.headers,
         })
+        } finally {
+          requestGate.release(gateKey)
+        }
       },
     }
   }

@@ -1,3 +1,21 @@
+## 0.5.11-fix7 - 2027-01-01（社区修复版）
+
+合并上游 0.5.12–0.5.16 的全部逻辑到 0.5.11-fix6 的修复版骨架上，针对「纯 user 请求也被 403 4100406 拒、旧版只有四级兜底且越兜越像机器人」这次故障。
+
+- 发送前 system→user 折叠（`system_to_user`，默认开）：第一发请求就把整段 `system` / `developer`（含 Anthropic 顶层 `system`、Responses `instructions`）折成最前面一条独立 user 消息并删掉 system 字段，首条 user 前垫常量 `（以下为本次会话的设定与背景信息）`；原内容完整保留。老装首次启动强制写为开启。
+- 设备级请求闸门 `src/marvis/request-gate.mjs`：同一设备（guid / openid）最多 2 个请求在飞、10 秒内最多 5 次发起，排队最多 10 秒，超时返回 `429 request_busy`；替代上游 0.5.13 之前与本地 fix 版各自维护的 4100404 分级冷却（10/20/40/80/120 分钟全部移除，撞到直接 `429 risk_blocked`，`Retry-After: 3`）。删除 `tests/cooldown.test.mjs`。
+- 工具全量打包 `src/marvis/tool-pack.mjs`（`tools_pack`，默认开）：请求里带 ≥1 个工具就把全部工具打包进唯一的 `invoke_mcp_tool`（`tools` 总数恒为 1），响应侧流式 / 非流式 / 多轮历史拆包还原原工具名与原参数。
+- 工具被拒文本桥接 `src/marvis/tool-bridge.mjs`（`tools_bridge`，默认开）：带工具的请求仍被 403 拒时，去掉 `tools` 用文本协议重试一次，响应里的 `<tool_call>{...}</tool_call>` 还原成原生 `tool_calls`（客户端要流式则合成 SSE）。
+- 上下文超限自动降输出预算：`looksLikeContextOverflow` 命中「输入与申请的输出预算超过模型总上下文容量」时，把 `max_tokens` / `max_completion_tokens` 降到 `contextOverflowCap()`（默认 8192，下限 1024）重试一次；仍超限返回 502 `context_overflow`，文案说明已自动降低输出预算重试一次仍被拒。
+- 流式 SSE 结尾 `data: [DONE]` 补齐终止空行（修 okhttp-sse 客户端 `byteCount < 0`）。
+- 官方 system 兜底 `withOfficialSystemFallback` 收拢全部 system / developer / `instructions` / 顶层 `system` 成一条官方模板开头的 system（issue #47）。
+- 保留修复版自有能力：插件选项 `固定QIMEI36`（含 `qimei36` / `QIMEI36` 别名）与 `qimei_fresh`；首行三级链 `first_line_sanitize` → `first_line_fallback` → `first_line_always` 与「提示词首行替换」选项 / 面板「首行文本」；403 分支诊断 `contentFilterHint(fallback, hadSystem)`，文案链接指向 gelang520 issue；官方模板作为第四级 `official_system_fallback` 排在 system→user 降级之后。
+- 403 四级顺序：① `tools_bridge`（仅带工具请求）→ ② `first_line_fallback` 换句 / `first_line_always` 备选句 → ③ `system_to_user` 降级 → ④ `official_system_fallback` 官方模板。同签名 60 秒短路缓存记录 `{ at, fallback, hadSystem }`，文案带「上次兜底：…」。
+- 线上取证（2027-01-01，服务器 103.143.231.105:3065，插件 0.5.11-fix6）：22:01 / 22:03 宿主对 `deepseek-v4.1-flash-official` 一次请求扇出 attempts=12，12 个账号全部 403 / 429；`95d98f5d` 单号打返回 429 `risk_blocked` 4100404，`fdaf3b6d` 出口 `182.44.28.14:12042` 连不上 `yybadaccess.3g.qq.com`。09:12–09:15 官方模板兜底还能 200，22:01 起官方模板兜底也 403。结论：上游对这批账号的设备指纹 / 出口 IP 风控收紧，12 号扇出放大风控。
+- `system_to_user` 语义：开（默认）= 发送前折叠，第一发就没有 system；关 = 首发原样带 system，403 后仍按三级兜底依次换兜底首行 / always 备选句、把 system 降级为独立 user、再用官方模板重试。`first_line_always` 需关闭 `system_to_user` 才看得到 system 首行改写效果。
+- 测试适配：`tests/always-mode-fallback.test.mjs` 的 always / blocked 用例显式传 `system_to_user: false`，并把「换句后仍 403」的预期改为继续降级 system→user；`tests/loader-model-support.test.mjs` 两条 blocked 用例预期改为「换兜底首行 → 仍 403 再降级 system→user」；`tests/fallback-cascade.test.mjs` 重写为 5 条覆盖默认折叠与四级链路；`tests/plugin-options.test.mjs` 选项键扩为 8 条。
+- 本地验证：`node --test` 312 项，284 通过，28 跳过，0 失败；`node scripts/check.mjs` 42 项通过，0 警告，0 失败。
+
 ## 0.5.11-fix6 - 2027-01-01（社区修复版）
 
 - 新增第四级 403 兜底 `official_system_fallback`（默认开）：首行改写、`system_to_user` 降级仍返回 403 4100406，或请求本身只有 user 消息时，把请求里的全部 system / developer / `instructions` / 顶层 `system` 收拢成一条以官方 Marvis system 模板开头的 system 消息重试一次；纯 user 请求在最前面补一条官方 system。官方模板正文位于 `src/marvis/official-system.mjs`，逐字取自上游 0.5.16（3529 字），正文未改。成功时按 `official_system` 记录并交给 `finalizeResponse(normalizeStreaming(...))`；仍被拒记为 `official_system_still_blocked`；发出阶段异常记为 `official_system_failed`。
@@ -52,6 +70,43 @@
 - 修正文档中的默认路由：首次初始化为 `order`，未设置的 `maxRPM` 补为 `15`；旧安装在尚未迁移且仍为 `rotate` 时会执行一次路由迁移。
 - 补齐安装包中的 `docs/`、`deploy/` 和第三方声明；GitHub 修复版不自动向上游同名 npm 包发布。
 - 补充公开仓库安装命令、验证范围与账号数据排除说明；本地测试为 232 通过、28 跳过、0 失败，插件检查为 42 项通过。
+## 0.5.15 — 2027-01-01
+
+- 上游再次收紧对部分账号的 tools 限制：这些账号只要请求里的 `tools` 非空就 403 4100406
+  （即使只剩 1 个普通工具；实测唯一放行的是「只有一个工具且工具名为 `invoke_mcp_tool`」）。
+  调整 `tools_pack` 为**全量打包**：`PACK_THRESHOLD` 改为 1，把所有工具（不再保留原生位）
+  全部打包进唯一的 `invoke_mcp_tool`（`tools` 总数恒为 1）；响应侧继续用原有的流式 / 非流式 /
+  多轮历史拆包还原原工具名与原参数
+- 测试：全 13 个账号（含 6 个此前受限账号）带工具请求均 200，流式与多轮工具结果拆包正常
+
+## 0.5.14 — 2026-12-31
+
+- 上游 2026-12-31 起 `tools` 数量 ≥3 → 403 4100406：新增开关 `tools_pack`（默认开）——
+  请求里 ≥3 个工具时保留 1 个常用工具原生，其余打包进一个 `invoke_mcp_tool` 别名；
+  响应侧（流式/非流式）把别名调用拆回原工具名 + 原参数；历史 `tool_calls` / `tool_use` / `tool_choice` 同步改写
+- 修复流式 SSE 结尾的 `data: [DONE]` 缺少终止空行（okhttp-sse 客户端收尾报 `byteCount < 0`）
+- 官方 system 兜底：把请求里的多条 system/developer（含顶层 `system` / `instructions`）收拢成一条
+- 测试 264 条（236 通过），`scripts/check.mjs` 42 项通过
+
+## 0.5.13 — 2026-12-31
+
+- 拆掉旧的三级兜底（清洗首行 → 403 换句 → 折 system），面板与选项里的首行相关项一并移除
+- 新增开关「空 system 被拒时改用官方模板」（`official_system_fallback`，默认**开**）：
+  折叠后仍被 403 拒时，用官方 Marvis system 模板（前 3529 字，逐字原文）重试一次
+- 去掉 403 后换兜底句重试的那一步
+- 移除 4100404 的本地分级冷却（10/20/40/80/120 分钟）；撞到直接 `429 risk_blocked`（`Retry-After: 3`）
+- 新增设备级请求闸门（同设备 2 并发 / 10 秒内 5 次发起，排队 10 秒，超时 `429 request_busy`）
+- 测试 243 条，`scripts/check.mjs` 42 项通过
+
+## 0.5.12 — 2026-12-30
+
+- 上游自 2026-12-28 起拒绝任何非空 `system` 消息（403 4100406）：新增开关
+  「发送前把 system 折成 user 消息」（`system_to_user`，默认开）—— 发送前把 system/developer
+  折成最前面一条独立 user 消息并删除 system 字段；**老装首次启动会被强制写成开启**
+- 关掉这个开关 = 回到原来的三级兜底（① 清洗首行 → ② 403 换句 → ③ 403 再折成 user）
+- 面板不再显示三个旧的首行开关（`first_line_sanitize` / `first_line_fallback` / `first_line_always`），行为保留
+- 修：403 重试路径也走折叠，不再白打一次必然 403 的请求
+- 测试 260 条（232 通过），`scripts/check.mjs` 42 项通过
 
 ## 0.5.11 — 2026-12-30
 

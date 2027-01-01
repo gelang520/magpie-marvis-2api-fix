@@ -211,6 +211,66 @@ export const FIXED_QIMEI_OPTION_KEY = "固定QIMEI36"
 
 export const PLUGIN_OPTIONS = Object.freeze([
   Object.freeze({
+    key: "system_to_user",
+    label: "Fold system into a user message before sending",
+    labels: {
+      zh: "发送前把 system 折成 user 消息",
+      "zh-TW": "傳送前把 system 折成 user 訊息",
+    },
+    default: true,
+    placement: "top",
+    confirm: "上游自 2026-12-28 起拒绝任何非空 system 消息（403 4100406）。开启后发送前先把整段 system 折成最前面一条 user 消息；关掉则不折、原样带着 system 发送。",
+    confirms: {
+      zh: "发送前会把整段 system 折成最前面一条独立 user 消息（内容不改）。关掉则不折、原样带着 system 发送。",
+    },
+  }),
+
+  Object.freeze({
+    key: "official_system_fallback",
+    label: "Retry with official Marvis prompt (403)",
+    labels: {
+      zh: "仍被拒时改用官方 system 模板",
+      "zh-TW": "仍被拒時改用官方 system 模板",
+    },
+    default: true,
+    placement: "top",
+    confirm: "前面的首行改写 / system 降级都被拒时，会用逐字官方 Marvis system 模板重试一次；模板自带 Marvis 身份，会覆盖调用方提示词。",
+    confirms: {
+      zh: "前面的首行改写 / system 降级都被拒时，会用逐字官方 Marvis system 模板重试一次；模板自带 Marvis 身份，会覆盖调用方提示词。",
+    },
+  }),
+
+  Object.freeze({
+    key: "tools_pack",
+    label: "Pack and send the tool bundle",
+    labels: {
+      zh: "打包发送工具包",
+      "zh-TW": "打包傳送工具包",
+    },
+    default: true,
+    placement: "top",
+    confirm: "上游 2026-12-31 起 tools 数量 ≥3 就回 403 4100406（issue #45）；2027-01-01 起部分受限账号只要 tools 非空就 403，只放行唯一一个 invoke_mcp_tool。开启后把全部工具（含原原生位）打包进唯一的 invoke_mcp_tool，tools 总数恒为 1；工具描述会从结构化 schema 变成文本，选工具/填参数准确率可能略降。",
+    confirms: {
+      zh: "开启后全部工具打包进唯一的 invoke_mcp_tool（tools 总数 = 1），响应侧拆回原工具名与参数。工具描述变成文本，准确率可能略降。",
+    },
+  }),
+
+  Object.freeze({
+    key: "tools_bridge",
+    label: "Text tool bridge when tools are rejected",
+    labels: {
+      zh: "工具被拒时改用文本桥接",
+      "zh-TW": "工具被拒時改用文字橋接",
+    },
+    default: true,
+    placement: "top",
+    confirm: "上游 403 拒绝带 tools 的请求时，去掉 tools 重试一次：把工具定义和调用格式写进最后一条用户消息，再从回复文本里解析 <tool_call> 还原成原生工具调用。工具准确率会低于原生调用。",
+    confirms: {
+      zh: "上游 403 拒绝带 tools 的请求时，去掉 tools 重试一次：把工具定义和调用格式写进最后一条用户消息，再从回复文本里解析 <tool_call> 还原成原生工具调用。",
+    },
+  }),
+
+  Object.freeze({
     key: "first_line_sanitize",
     label: "Clean blocked first lines before sending",
     labels: {
@@ -236,34 +296,6 @@ export const PLUGIN_OPTIONS = Object.freeze([
     placement: "top",
   }),
 
-  Object.freeze({
-    key: "system_to_user",
-    label: "Auto-downgrade system to a user message when still blocked",
-    labels: {
-      zh: "仍被拒时自动降级 system 为 user",
-      "zh-TW": "仍被拒時自動降級 system 為 user",
-    },
-    default: true,
-    placement: "top",
-    confirm: "首行清洗和兜底都被拒时，自动把整段 system 改成最前面一条 user 消息再试一次。指令权重会低于 system，严格 JSON/工具约束可能变松。",
-    confirms: {
-      zh: "首行换了还被拒时，会把整段 system 改成最前面一条 user 消息重试一次。指令权重会低于 system，严格 JSON/工具约束可能变松。",
-    },
-  }),
-  Object.freeze({
-    key: "official_system_fallback",
-    label: "Retry with official Marvis prompt (403)",
-    labels: {
-      zh: "仍被拒时改用官方 system 模板",
-      "zh-TW": "仍被拒時改用官方 system 模板",
-    },
-    default: true,
-    placement: "top",
-    confirm: "前面的首行改写 / system 降级都被拒时，会用逐字官方 Marvis system 模板重试一次；模板自带 Marvis 身份，会覆盖调用方提示词。",
-    confirms: {
-      zh: "前面的首行改写 / system 降级都被拒时，会用逐字官方 Marvis system 模板重试一次；模板自带 Marvis 身份，会覆盖调用方提示词。",
-    },
-  }),
   Object.freeze({
     key: "first_line_always",
     label: "Rewrite the first line of every request",

@@ -1,4 +1,4 @@
-// 三级兜底链路：清洗 → 首行兜底 → system 降级为 user
+// 三级兜底链路：清洗 → 首行兜底 → system 降级为 user → 官方模板
 import test from "node:test"
 import assert from "node:assert/strict"
 
@@ -45,14 +45,15 @@ function req(system) {
 }
 
 test("四级链路：清洗 → 兜底 → 降级为 user → 官方 system 模板（每次都被 403 时走满）", async () => {
-  const key = process.env.MAGPIE_CONFIG
   const s = stub(() => blocked())
   try {
     const r = req("You are a helpful code reviewer.")
-    const describe = await loaderHook({ magpie: { option: () => undefined } })(async () => AUTH)
+    const describe = await loaderHook({
+      magpie: { option: (_p, k) => ((k === "system_to_user" || k === "first_line_sanitize") ? false : undefined) },
+    })(async () => AUTH)
     const res = await describe.fetch(r.url, r.init)
     assert.equal(res.status, 403)
-    // 第 1 次原样（清洗后）→ 403；第 2 次兜底首行 → 403；第 3 次降级 user → 403；第 4 次官方模板 → 403
+    // 第 1 次原样 → 403；第 2 次兜底首行 → 403；第 3 次降级 user → 403；第 4 次官方模板 → 403
     assert.equal(s.calls.length, 4, "四层兜底每层各请求一次")
     const downgraded = JSON.parse(s.calls[2].init.body)
     assert.ok(!downgraded.messages.some((m) => m.role === "system" || m.role === "developer"), "降级那次不应再有 system/developer")
@@ -68,18 +69,67 @@ test("四级链路：清洗 → 兜底 → 降级为 user → 官方 system 模�
   }
 })
 
-test("降级成功则返回 200，且发给上游的最后一次没有 system", async () => {
-  const s = stub((n) => (n === 1 ? blocked() : ok()))
+test("默认：发送前就折 system → 上游 403 时不再重试（已经没有 system 可换）", async () => {
+  const s = stub(() => blocked())
   try {
-    const r = req("You are Claude Code, Anthropic's official CLI for Claude.")
-    const describe = await loaderHook({ magpie: { option: () => undefined } })(async () => AUTH)
+    const r = req("You are a helpful assistant.")
+    const describe = await loaderHook({ magpie: { option: (_p, k) => (k === "official_system_fallback" ? false : undefined) } })(async () => AUTH)
     const res = await describe.fetch(r.url, r.init)
-    assert.equal(res.status, 200)
-    const last = JSON.parse(s.calls[s.calls.length - 1].init.body)
-    assert.ok(!last.messages.some((m) => m.role === "system" || m.role === "developer"))
-    assert.equal(last.messages[0].role, "user")
-    assert.match(last.messages[0].content, /Claude Code/, "原 system 内容要保留在 user 消息里")
+    assert.equal(res.status, 403)
+    assert.equal(s.calls.length, 1, `关掉官方兜底后只打一发，实际 ${s.calls.length}`)
+    const sent = JSON.parse(s.calls[0].init.body)
+    assert.ok(!sent.messages.some((m) => m.role === "system" || m.role === "developer"), "发给上游的请求不应再有 system/developer")
+    assert.equal(sent.messages[0].role, "user")
   } finally {
     s.restore()
   }
+})
+
+test("默认：第一次发给上游就没有 system，原内容保留在 user 消息里（带常量前缀）", async () => {
+  const s = stub(() => ok())
+  try {
+    const r = req("You are Claude Code, Anthropic's official CLI tool for Claude.")
+    const describe = await loaderHook({ magpie: { option: () => undefined } })(async () => AUTH)
+    const res = await describe.fetch(r.url, r.init)
+    assert.equal(res.status, 200)
+    assert.equal(s.calls.length, 1, "折完一次就 200，不重试")
+    const sent = JSON.parse(s.calls[0].init.body)
+    assert.ok(!sent.messages.some((m) => m.role === "system" || m.role === "developer"))
+    assert.equal(sent.messages[0].role, "user")
+    assert.ok(sent.messages[0].content.startsWith("（以下为本次会话的设定与背景信息）\n"), "垫常量前缀")
+    assert.match(sent.messages[0].content, /Claude Code/, "原 system 内容要保留")
+  } finally {
+    s.restore()
+  }
+})
+
+test("0.5.13 把 official_system_fallback 关掉：折叠后仍 403 → 直接报 403，不重试", async () => {
+  const s = stub(() => blocked())
+  try {
+    const r = req("You are a helpful assistant.")
+    const describe = await loaderHook({ magpie: { option: (_p, k) => (k === "official_system_fallback" ? false : undefined) } })(async () => AUTH)
+    const res = await describe.fetch(r.url, r.init)
+    assert.equal(res.status, 403)
+    assert.equal(s.calls.length, 1, "关掉官方兜底 → 只打一发")
+    const j = await res.json()
+    assert.match(j.error.message, /兜底：none/)
+  } finally { s.restore() }
+})
+
+test("0.5.13 打开 official_system_fallback：折叠后 403 → 用官方模板重试一次并成功", async () => {
+  const s = stub((n) => (n === 1 ? blocked() : ok()))
+  try {
+    const r = req("You are a helpful assistant.")
+    const describe = await loaderHook({ magpie: { option: (_p, k) => (k === "official_system_fallback" ? true : undefined) } })(async () => AUTH)
+    const res = await describe.fetch(r.url, r.init)
+    assert.equal(res.status, 200)
+    assert.equal(s.calls.length, 2, "第一次折叠体被 403 → 第二次用官方 system 重试")
+    const first = JSON.parse(s.calls[0].init.body)
+    assert.ok(!first.messages.some((m) => m.role === "system"), "第一发是折叠后的（空 system）")
+    const second = JSON.parse(s.calls[1].init.body)
+    const sys = second.messages.find((m) => m.role === "system")
+    assert.ok(sys, "第二发带 system")
+    assert.ok(String(sys.content).startsWith("# 角色定位\n\n你是功能强大的 AI 助手，名字叫 Marvis（马维斯）"), "官方模板逐字开头")
+    assert.ok(String(sys.content).includes("You are a helpful assistant."), "原 system 内容追加在官方模板后面")
+  } finally { s.restore() }
 })
