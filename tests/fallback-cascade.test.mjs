@@ -3,6 +3,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 const { loaderHook } = await import("../src/hooks/loader.mjs")
+const { OFFICIAL_SYSTEM_FALLBACK } = await import("../src/marvis/official-system.mjs")
 
 const AUTH = Object.freeze({
   access: "mv_test_offline_only",
@@ -43,21 +44,25 @@ function req(system) {
   }
 }
 
-test("三级链路：清洗 → 兜底 → 降级为 user（每次都被 403 时走满三级）", async () => {
+test("四级链路：清洗 → 兜底 → 降级为 user → 官方 system 模板（每次都被 403 时走满）", async () => {
   const key = process.env.MAGPIE_CONFIG
   const s = stub(() => blocked())
   try {
-    const r = req("You are a helpful assistant.")
+    const r = req("You are a helpful code reviewer.")
     const describe = await loaderHook({ magpie: { option: () => undefined } })(async () => AUTH)
     const res = await describe.fetch(r.url, r.init)
     assert.equal(res.status, 403)
-    // 第 1 次原样（清洗后）→ 403；第 2 次兜底首行 → 403；第 3 次降级 user → 403
-    assert.ok(s.calls.length >= 2, `至少要重试一次，实际 ${s.calls.length}`)
-    const last = JSON.parse(s.calls[s.calls.length - 1].init.body)
-    if (s.calls.length >= 3) {
-      assert.ok(!last.messages.some((m) => m.role === "system" || m.role === "developer"), "降级后不应再有 system/developer")
-      assert.equal(last.messages[0].role, "user")
-    }
+    // 第 1 次原样（清洗后）→ 403；第 2 次兜底首行 → 403；第 3 次降级 user → 403；第 4 次官方模板 → 403
+    assert.equal(s.calls.length, 4, "四层兜底每层各请求一次")
+    const downgraded = JSON.parse(s.calls[2].init.body)
+    assert.ok(!downgraded.messages.some((m) => m.role === "system" || m.role === "developer"), "降级那次不应再有 system/developer")
+    assert.equal(downgraded.messages[0].role, "user")
+    const official = JSON.parse(s.calls[3].init.body)
+    assert.equal(official.messages[0].role, "system")
+    assert.ok(official.messages[0].content.startsWith(OFFICIAL_SYSTEM_FALLBACK), "最后一级用官方 system 模板")
+    assert.ok(official.messages[0].content.includes("You are a helpful code reviewer."), "原 system 内容追加在模板后")
+    const payload = await res.json()
+    assert.match(payload.error.message, /兜底：official_system_still_blocked/)
   } finally {
     s.restore()
   }
@@ -71,7 +76,6 @@ test("降级成功则返回 200，且发给上游的最后一次没有 system", 
     const res = await describe.fetch(r.url, r.init)
     assert.equal(res.status, 200)
     const last = JSON.parse(s.calls[s.calls.length - 1].init.body)
-    console.error("DBG calls=", s.calls.length, JSON.stringify((last.messages||[]).map((m)=>m.role)))
     assert.ok(!last.messages.some((m) => m.role === "system" || m.role === "developer"))
     assert.equal(last.messages[0].role, "user")
     assert.match(last.messages[0].content, /Claude Code/, "原 system 内容要保留在 user 消息里")

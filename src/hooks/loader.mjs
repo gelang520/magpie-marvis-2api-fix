@@ -15,6 +15,7 @@ import { riskCooldownLeft, noteRiskCooldown, clearRiskCooldown, normalizeQimei36
 import { ImageError, generateImages } from "../marvis/image.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
+import { OFFICIAL_SYSTEM_FALLBACK } from "../marvis/official-system.mjs"
 
 /**
  * 上游说「模型不行」的信号 —— 只收**模型级**的，映射成 404（搁置这个模型，不打死账号）。
@@ -88,7 +89,7 @@ const CONTENT_FILTER_HINT =
  * 宿主把一轮请求扇出到 12 个账号，每个账号都在约 0.03 秒内收到 4100406。
  * 说明该错误不只由 system 首行触发，也会按设备指纹 / 出口 IP 统一拦截。
  */
-function contentFilterHint(fallback) {
+function contentFilterHint(fallback, hadSystem = true) {
   if (fallback === "not_applicable") {
     return (
       "上游返回 403（4100406「非法请求」）。这条请求里没有 system/developer 消息，没有首行可改写 —— " +
@@ -117,6 +118,30 @@ function contentFilterHint(fallback) {
     return (
       CONTENT_FILTER_HINT +
       "\n诊断：首行兜底重试仍被拒，随后把 system 降级为 user 的那次重发在发出阶段异常中断（未拿到上游响应），可稍后重试。"
+    )
+  }
+  if (fallback === "official_system_still_blocked") {
+    if (!hadSystem) {
+      return (
+        "上游返回 403（4100406「非法请求」）。这条请求里没有 system/developer 消息，没有首行可改写 —— " +
+        "这次拦截与「系统提示词首句被当成身份指纹」无关，也不是密钥或登录问题。" +
+        "插件已自动补上官方 Marvis system 模板并重试一次，上游仍然拒绝。" +
+        "不含 system 的纯 user 请求同样被拒时，拦截点在上游的设备指纹 / 出口 IP 风控：" +
+        "先停一段时间零请求后再用单账号试，或在面板「Marvis QIMEI36」换一枚设备码 / 换网络出口。" +
+        "反馈请把完整报错贴到 https://github.com/gelang520/magpie-marvis-2api-fix/issues 。"
+      )
+    }
+    return (
+      "上游返回 403（4100406「非法请求」）。已走完当前可用的首行改写 / system 降级 / 官方 Marvis system 模板兜底重试，上游仍拒绝。" +
+      "这不是密钥或登录问题；走到这一步，拦截点在上游对当前账号 / 设备指纹 / 出口 IP 的持续风控：" +
+      "停一段时间零请求后再用单账号试，或重新登录 / 更换新的 Marvis 账号。" +
+      "反馈请把完整报错贴到 https://github.com/gelang520/magpie-marvis-2api-fix/issues 。"
+    )
+  }
+  if (fallback === "official_system_failed") {
+    return (
+      "上游返回 403（4100406「非法请求」）。前面的首行 / system 降级兜底之后，改用官方 Marvis system 模板重试时在发出阶段异常中断（未拿到上游响应），可稍后重试。" +
+      "这不是密钥或登录问题；反馈请把完整报错贴到 https://github.com/gelang520/magpie-marvis-2api-fix/issues 。"
     )
   }
   return CONTENT_FILTER_HINT
@@ -255,10 +280,11 @@ function firstLineOption(input, options) {
   const blocked = switched("first_line_fallback", true)
   const sanitize = switched("first_line_sanitize", true)
   const systemToUser = switched("system_to_user", true)
+  const officialFallback = switched("official_system_fallback", true)
   const mode = always ? "always" : blocked ? "blocked" : "off"
   // 403 重试用「另一句」：用户自定义了就用用户那句（保持可控），否则用内置第二句
   const retryText = text === FALLBACK_FIRST_LINE ? FALLBACK_FIRST_LINE_2 : text
-  return { mode, text, retryText, sanitize, systemToUser, fallback: blocked }
+  return { mode, text, retryText, sanitize, systemToUser, officialFallback, fallback: blocked }
 }
 
 /**
@@ -445,6 +471,51 @@ function systemToUserBody(json) {
   if (Array.isArray(json.messages)) out.messages = [{ role: "user", content: parts.join("\n\n") }, ...rest]
   delete out.instructions
   delete out.system
+  return out
+}
+
+/**
+ * 第四级兜底（移植自上游 0.5.13）：折叠成纯 user 仍被 403 拒时，
+ * 用官方 Marvis system 模板重试一次。官方模板自带 Marvis 身份，会覆盖调用方人格；
+ * 只在前面兜底全部失败时启用。把所有 system/developer/instructions/top-level system
+ * 收拢成一条以官方模板开头的 system，避免残留第二条非官方 system 继续触发 403。
+ */
+export function withOfficialSystemFallback(json, official = OFFICIAL_SYSTEM_FALLBACK) {
+  if (!json || typeof json !== "object") return json
+  const textOf = (c) => {
+    if (typeof c === "string") return c
+    if (Array.isArray(c)) return c.map((b) => (b && typeof b.text === "string" ? b.text : typeof b === "string" ? b : "")).join("\n")
+    if (c && typeof c.text === "string") return c.text
+    return ""
+  }
+  const joinText = (t) => (t && t.trim() ? `${official}\n\n${t}` : official)
+  const parts = []
+  const rest = []
+  if (Array.isArray(json.messages)) {
+    for (const m of json.messages) {
+      if (m && typeof m === "object" && (m.role === "system" || m.role === "developer")) {
+        const t = textOf(m.content).trim()
+        if (t) parts.push(t)
+        continue
+      }
+      rest.push(m)
+    }
+  }
+  for (const v of [json.instructions, json.system]) {
+    const t = textOf(v).trim()
+    if (t) parts.push(t)
+  }
+  const changedLocal = parts.length > 0 || Array.isArray(json.messages)
+  if (!changedLocal) return json
+  const out = { ...json }
+  if (Array.isArray(json.messages)) {
+    out.messages = [{ role: "system", content: joinText(parts.join("\n\n")) }, ...rest]
+    delete out.instructions
+    delete out.system
+  } else if (json.system !== undefined || json.instructions !== undefined) {
+    if (json.system !== undefined) out.system = joinText(textOf(json.system))
+    if (json.instructions !== undefined) out.instructions = joinText(textOf(json.instructions))
+  }
   return out
 }
 
@@ -1037,10 +1108,11 @@ export function loaderHook(input, options = {}) {
           const cached = blockedSignatures.get(blockSig)
           if (cached) {
             const lastFallback = typeof cached === "string" ? "unknown" : (cached.fallback || "unknown")
+            const cachedHadSystem = typeof cached === "string" ? true : cached.hadSystem !== false
             return errorResponse(
               403,
               "content_filtered",
-              contentFilterHint(lastFallback) +
+              contentFilterHint(lastFallback, cachedHadSystem) +
                 `\n\n上游原文：（同一请求 60 秒内已被判 403，本地短路，未再请求上游；上次兜底：${lastFallback}）` +
                 "\n兜底：skipped",
             )
@@ -1203,8 +1275,29 @@ export function loaderHook(input, options = {}) {
               } catch { fallback = "system_to_user_failed" }
             }
           }
+          // 第四级（上游 0.5.13 官方模板兜底）：折叠后仍 403，或请求本身就没有 system，
+          // 用逐字官方 system 模板重试一次。每次 callUpstream 都会现签新的 uskey。
+          if (firstLine.officialFallback && requestJson) {
+            const withOfficial = withOfficialSystemFallback(requestJson)
+            if (withOfficial !== requestJson) {
+              try {
+                const r3 = await callUpstream(JSON.stringify(withOfficial))
+                if (r3.ok) {
+                  try { console.error("[marvis] 403 官方 system 兜底重试成功 fallback=official_system") } catch {}
+                  return finalizeResponse(normalizeStreaming(r3))
+                }
+                try {
+                  const t3 = await r3.clone().text().catch(() => "")
+                  if (t3) text = t3
+                } catch {}
+                fallback = "official_system_still_blocked"
+              } catch {
+                fallback = "official_system_failed"
+              }
+            }
+          }
           // 记下签名：60 秒内同样的字节再来就直接本地短路（issue #32）
-          if (blockSigEnabled()) blockedSignatures.set(blockSig, { at: Date.now(), fallback })
+          if (blockSigEnabled()) blockedSignatures.set(blockSig, { at: Date.now(), fallback, hadSystem: rewritable })
           const upstreamSnippet = text.replace(/\s+/g, " ").slice(0, 200)
           // 上游原文进 magpie 日志（同一签名 60 秒只打一次），issue #32 需要的"上游 body 前 300 字"
           if (blockSigEnabled() && !loggedSigs.has(blockSig)) {
@@ -1216,7 +1309,7 @@ export function loaderHook(input, options = {}) {
           return errorResponse(
             retryable ? 429 : 403,
             retryable ? "content_filtered_retryable" : "content_filtered",
-            contentFilterHint(fallback) +
+            contentFilterHint(fallback, rewritable) +
               `\n\n上游原文：${upstreamSnippet}` +
               `\n兜底：${fallback}` +
               (retryable ? "\n（按 MARVIS_403_RETRYABLE 当作临时状态返回 429，建议 60 秒后重试）" : ""),

@@ -251,6 +251,20 @@ export const PLUGIN_OPTIONS = Object.freeze([
     },
   }),
   Object.freeze({
+    key: "official_system_fallback",
+    label: "Retry with official Marvis prompt (403)",
+    labels: {
+      zh: "仍被拒时改用官方 system 模板",
+      "zh-TW": "仍被拒時改用官方 system 模板",
+    },
+    default: true,
+    placement: "top",
+    confirm: "前面的首行改写 / system 降级都被拒时，会用逐字官方 Marvis system 模板重试一次；模板自带 Marvis 身份，会覆盖调用方提示词。",
+    confirms: {
+      zh: "前面的首行改写 / system 降级都被拒时，会用逐字官方 Marvis system 模板重试一次；模板自带 Marvis 身份，会覆盖调用方提示词。",
+    },
+  }),
+  Object.freeze({
     key: "first_line_always",
     label: "Rewrite the first line of every request",
     labels: { zh: "每个请求都改写首行（文本在「选项」里）" },

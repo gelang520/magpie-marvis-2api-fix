@@ -1,3 +1,12 @@
+## 0.5.11-fix6 - 2027-01-01（社区修复版）
+
+- 新增第四级 403 兜底 `official_system_fallback`（默认开）：首行改写、`system_to_user` 降级仍返回 403 4100406，或请求本身只有 user 消息时，把请求里的全部 system / developer / `instructions` / 顶层 `system` 收拢成一条以官方 Marvis system 模板开头的 system 消息重试一次；纯 user 请求在最前面补一条官方 system。官方模板正文位于 `src/marvis/official-system.mjs`，逐字取自上游 0.5.16（3529 字），正文未改。成功时按 `official_system` 记录并交给 `finalizeResponse(normalizeStreaming(...))`；仍被拒记为 `official_system_still_blocked`；发出阶段异常记为 `official_system_failed`。
+- 插件选项新增 `official_system_fallback`（英文 label `Retry with official Marvis prompt (403)`，中文 label「仍被拒时改用官方 system 模板」，`placement: "top"`，默认开，带确认文案）。该模板自带 Marvis 身份与拒答话术，会覆盖调用方人格，只在前面几级兜底全部失败后触发。
+- 403 诊断文案同步区分第四级结果：无 system 的纯 user 分支写明「与『系统提示词首句被当成身份指纹』无关」、插件已补官方模板重试一次、拦截点在上游设备指纹 / 出口 IP 风控；原本带 system 的分支写明四层均已执行。60 秒同签名短路缓存同时记录 `hadSystem`，纯 user 请求的短路文案沿用同一分支。
+- 新增 `tests/official-fallback.test.mjs` 5 条：多条 system / developer 合并、messages 与顶层 system 同时收拢、Anthropic 顶层 system 加前缀、Responses `instructions` 加前缀、纯 user 请求补官方 system。更新 `tests/always-mode-fallback.test.mjs`、`tests/fallback-cascade.test.mjs`、`tests/loader-model-support.test.mjs`、`tests/plugin-options.test.mjs` 覆盖四级链路、缓存与开关。
+- 线上取证（2027-01-01，部署 fix6 之前，服务器 103.143.231.105:3065，插件 0.5.11-fix5）：07:00–07:02 尚有 11 条 Marvis 200，落点为同族 `deepseek-v4.1-flash-official → deepseek-v4.1-flash-external`；07:05:52 起持续 403 `4100406 非法请求`，到 08:53 已约 1 小时 48 分。08:48 用纯 user、无 system、无 tools 的最小请求复测，宿主扇出到 12 个账号（各走不同出口）全部 403；08:49–08:53 单账号隔离复测：`5f6dcb69` 经 `36.138.155.49:12008` 返回 403，改直连仍 403；`95d98f5d` 经 `36.134.25.103:12001` 仍 403。同期本地 QIMEI / uskey 探针 337 ms 拿到 36 位 qimei 与 504 字 uskey，插件错误日志无 qimei 失败行，12 个账号均已恢复启用。结论：这次 403 与首行、密钥、登录态无关，也不是单个出口 IP 或多号并发导致，拦截点在上游对这批账号的设备指纹 / 出口 IP 持续风控；fix6 的官方模板兜底是插件侧尚未实测的下一层手段。
+- 本地验证：`node --test` 282 项，254 通过，28 跳过，0 失败；`node scripts/check.mjs` 42 项通过，0 警告，0 失败。
+
 ## 0.5.11-fix5 - 2027-01-01（社区修复版）
 
 - 修复无「Marvis」页的 WebUI 宿主（如 Agent2API 3.7.10）无法配置固定设备码的问题：插件钩子的「选项」JSON 新增 `固定QIMEI36` 键（同时兼容 `qimei36` / `QIMEI36` 别名），填 36 位十六进制即可作为全局默认 QIMEI36，留空或格式不合格时继续走原有文件 / 每请求申请路径。

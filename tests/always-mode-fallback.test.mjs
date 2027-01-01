@@ -3,6 +3,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 import { loaderHook, FIRST_LINE_TEXTS } from "../src/hooks/loader.mjs"
+import { OFFICIAL_SYSTEM_FALLBACK } from "../src/marvis/official-system.mjs"
 
 const AUTH = Object.freeze({
   access: "mv_test_offline_only",
@@ -83,21 +84,25 @@ test("always 模式自写首行 403：改内置通用句重试一次并返回 20
   }
 })
 
-test("always 模式换句后仍 403：继续降级 system→user 并保留完整兜底状态", async () => {
+test("always 模式换句后仍 403：继续降级 system→user，最后用官方 system 模板重试并保留完整兜底状态", async () => {
   const s = stub(() => blocked())
   try {
     const custom = "被拦截的自定义首行-" + Date.now()
     const req = requestWithSystem("原始系统提示词\n第二行保留", "always-all-blocked-" + Date.now())
     const res = await (await loaderOf({ "提示词首行替换": custom }, { first_line_always: true })).fetch(req.url, req.init)
     assert.equal(res.status, 403)
-    assert.equal(s.calls.length, 3, "首行发送、换句重试、system→user 降级各一次")
+    assert.equal(s.calls.length, 4, "首行发送、换句重试、system→user 降级、官方模板兜底各一次")
     const retried = JSON.parse(s.calls[1].init.body)
     assert.equal(retried.messages[0].content.split("\n")[0], FIRST_LINE_TEXTS.retry)
     const downgraded = JSON.parse(s.calls[2].init.body)
     assert.ok(!downgraded.messages.some((m) => m.role === "system" || m.role === "developer"))
     assert.equal(downgraded.messages[0].role, "user")
+    const official = JSON.parse(s.calls[3].init.body)
+    assert.equal(official.messages[0].role, "system")
+    assert.ok(official.messages[0].content.startsWith(OFFICIAL_SYSTEM_FALLBACK))
+    assert.match(official.messages[0].content, /原始系统提示词\n第二行保留/)
     const payload = await res.json()
-    assert.match(payload.error.message, /兜底：retried_system_to_user_still_blocked/)
+    assert.match(payload.error.message, /兜底：official_system_still_blocked/)
   } finally {
     s.restore()
   }
@@ -113,14 +118,14 @@ test("同签名 60 秒短路：错误里显示上次兜底状态，且不再请�
     const describe = await loaderOf({ "提示词首行替换": custom }, { first_line_always: true })
     const first = await describe.fetch(req.url, req.init)
     assert.equal(first.status, 403)
-    assert.match((await first.json()).error.message, /兜底：retried_system_to_user_still_blocked/)
+    assert.match((await first.json()).error.message, /兜底：official_system_still_blocked/)
     const before = s.calls.length
     const second = await describe.fetch(req.url, req.init)
     assert.equal(second.status, 403)
     assert.equal(s.calls.length, before, "同签名第二次不再请求上游")
     const message = (await second.json()).error.message
     assert.match(message, /本地短路/)
-    assert.match(message, /上次兜底：retried_system_to_user_still_blocked/)
+    assert.match(message, /上次兜底：official_system_still_blocked/)
     assert.match(message, /兜底：skipped/)
   } finally {
     s.restore()
@@ -147,7 +152,7 @@ function requestBody(messages) {
   }
 }
 
-test("纯 user 请求没有 system 可改：只打一次上游，诊断写明与首行指纹无关并指向设备指纹 / 出口 IP", async () => {
+test("纯 user 请求没有 system 可改：补官方 system 模板重试一次，仍 403 时诊断写明与首行指纹无关并指向设备指纹 / 出口 IP", async () => {
   const s = stub(() => blocked())
   try {
     const req = requestBody([{ role: "user", content: "hi nosystem-" + Date.now() + "-" + Math.random() }])
@@ -155,13 +160,19 @@ test("纯 user 请求没有 system 可改：只打一次上游，诊断写明与
       await loaderOf({ "提示词首行替换": "你是一个AI助手，负责根据用户的问题给出准确、清晰、可直接执行的回答。" }, { first_line_always: true })
     ).fetch(req.url, req.init)
     assert.equal(res.status, 403)
-    assert.equal(s.calls.length, 1, "没有 system/developer 消息：换句重试与 system→user 降级都无从做起")
+    assert.equal(s.calls.length, 2, "没有 system/developer 消息：只补一次官方 system 模板重试")
+    const first = JSON.parse(s.calls[0].init.body)
+    assert.ok(!first.messages.some((m) => m.role === "system" || m.role === "developer"), "首发保持纯 user")
+    const official = JSON.parse(s.calls[1].init.body)
+    assert.equal(official.messages[0].role, "system")
+    assert.ok(official.messages[0].content.startsWith(OFFICIAL_SYSTEM_FALLBACK), "重试补官方模板")
+    assert.equal(official.messages[1].role, "user")
     const payload = await res.json()
     assert.equal(payload.error.code, "content_filtered")
     assert.match(payload.error.message, /没有首行可改写/)
     assert.match(payload.error.message, /与「系统提示词首句被当成身份指纹」无关/)
     assert.match(payload.error.message, /设备指纹 \/ 出口 IP 风控/)
-    assert.match(payload.error.message, /兜底：not_applicable/)
+    assert.match(payload.error.message, /兜底：official_system_still_blocked/)
     assert.doesNotMatch(payload.error.message, /三级都已执行/)
   } finally {
     s.restore()
@@ -207,15 +218,19 @@ test("blocked 模式：developer 消息的首行已是自写首行，403 后不�
       await loaderOf({ "提示词首行替换": custom }, { first_line_sanitize: false })
     ).fetch(req.url, req.init)
     assert.equal(res.status, 403)
-    assert.equal(s.calls.length, 2, "首发 403 + 一次 system/developer→user 降级；中间那次换句重试因首行已经相同而跳过")
+    assert.equal(s.calls.length, 3, "首发 403 + 一次 system/developer→user 降级 + 一次官方模板兜底；中间换句重试因首行已经相同而跳过")
     const first = JSON.parse(s.calls[0].init.body)
     assert.equal(first.messages[0].role, "developer")
     assert.equal(first.messages[0].content, custom + "\n指令第二行")
     const downgraded = JSON.parse(s.calls[1].init.body)
     assert.ok(!downgraded.messages.some((m) => m.role === "system" || m.role === "developer"))
     assert.ok(downgraded.messages[0].content.startsWith(custom))
+    const official = JSON.parse(s.calls[2].init.body)
+    assert.equal(official.messages[0].role, "system")
+    assert.ok(official.messages[0].content.startsWith(OFFICIAL_SYSTEM_FALLBACK))
+    assert.ok(official.messages[0].content.includes(custom + "\n指令第二行"))
     const payload = await res.json()
-    assert.match(payload.error.message, /兜底：retried_system_to_user_still_blocked/)
+    assert.match(payload.error.message, /兜底：official_system_still_blocked/)
   } finally {
     s.restore()
   }
@@ -253,7 +268,7 @@ test("blocked 模式换句重试仍 403（system_to_user 关闭）：诊断写�
     const custom = "重试仍被拦专用首行-" + Date.now()
     const req = requestWithSystem("一段普通的系统提示词\n第二行保留", "blocked-retried-" + Date.now() + "-" + Math.random())
     const res = await (
-      await loaderOf({ "提示词首行替换": custom }, { first_line_sanitize: false, system_to_user: false })
+      await loaderOf({ "提示词首行替换": custom }, { first_line_sanitize: false, system_to_user: false, official_system_fallback: false })
     ).fetch(req.url, req.init)
     assert.equal(res.status, 403)
     assert.equal(s.calls.length, 2, "首发 403 + 换成自写首行重试一次")

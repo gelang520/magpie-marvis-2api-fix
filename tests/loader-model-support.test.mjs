@@ -637,7 +637,7 @@ test("默认 blocked：403 后换兜底首行重试一次，第二次仍 403 才
       ...body.messages,
     ]
     req.init.body = JSON.stringify(body)
-    const res = await (await loaderOf({}, { system_to_user: false, first_line_sanitize: false })).fetch(req.url, req.init)
+    const res = await (await loaderOf({}, { system_to_user: false, first_line_sanitize: false, official_system_fallback: false })).fetch(req.url, req.init)
     assert.equal(s.calls.length, 2, "被拦之后要重试一次（一次原样、一次兜底）")
     const retried = JSON.parse(s.calls[1].init.body)
     assert.equal(
@@ -699,7 +699,7 @@ test("403 时首行已经是兜底第二句 → 不重试（只打一次）", as
     const body = JSON.parse(req.init.body)
     body.messages = [{ role: "system", content: FIRST_LINE_TEXTS.retry }, ...body.messages]
     req.init.body = JSON.stringify(body)
-    const res = await (await loaderOf({}, { system_to_user: false, first_line_sanitize: false })).fetch(req.url, req.init)
+    const res = await (await loaderOf({}, { system_to_user: false, first_line_sanitize: false, official_system_fallback: false })).fetch(req.url, req.init)
     assert.equal(res.status, 403)
     assert.equal(s.calls.length, 1, "首行已经是兜底句了，重试也一样被拦，不再白打一次")
   } finally {
@@ -711,7 +711,7 @@ test("两个开关都关 → 403 不重试、不改写（一个字节都不改�
   const s = stubFetch(() => upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" }))
   try {
     const req = requestFor("DeepSeek-V4.1flash-1017")
-    const res = await (await loaderOf({}, { first_line_fallback: false })).fetch(req.url, req.init)
+    const res = await (await loaderOf({}, { first_line_fallback: false, official_system_fallback: false })).fetch(req.url, req.init)
     assert.equal(s.calls.length, 1)
     assert.equal(res.status, 403)
   } finally {
@@ -925,7 +925,7 @@ test("403 content_filtered 的错误里带上游原文与兜底状态", async ()
   const s = stubFetch(() => upstreamError(403, { code: 4100406, msg: "非法请求" }))
   try {
     const req = requestFor("DeepSeek-V4.1flash-1017", false)
-    const res = await (await loaderOf()).fetch(req.url, req.init)
+    const res = await (await loaderOf({}, { official_system_fallback: false })).fetch(req.url, req.init)
     assert.equal(res.status, 403)
     const payload = await res.json()
     assert.match(payload.error.message, /上游原文/)
