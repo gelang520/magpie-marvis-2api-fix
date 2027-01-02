@@ -105,9 +105,42 @@ test("RPC 5104002 stays on the requested model without automatic substitution", 
   await exercise((_c, n) => n === 1 ? blocked() : new Response(JSON.stringify({ code: 5104002, msg: "RPC error" }), { status: 500 }), async calls => {
     const res = await send(await client())
     assert.equal(res.status, 500)
-    assert.equal((await res.json()).code, 5104002)
+    const payload = await res.json()
+    assert.equal(payload.code, 5104002)
+    assert.equal(payload.msg, "RPC error")
+    assert.equal(payload.error.code, "upstream_rpc_error")
+    assert.match(payload.error.message, /chat=403\/4100406, messages=500\/5104002/)
+    assert.equal(res.headers.get("x-marvis-endpoint"), "messages")
     assert.equal(calls.length, 2)
     assert.ok(calls.every(c => c.json.model === MODEL))
+  })
+})
+
+test("direct JSON gateway failures expose their status and business code to the host", async () => {
+  await exercise(() => new Response(JSON.stringify({ code: 5104999, msg: "service unavailable" }), { status: 502 }), async calls => {
+    const res = await send(await client())
+    const payload = await res.json()
+    assert.equal(res.status, 502)
+    assert.equal(payload.code, 5104999)
+    assert.equal(payload.error.code, "upstream_http_error")
+    assert.match(payload.error.message, /chat=502\/5104999/)
+    assert.equal(res.headers.get("x-marvis-endpoint"), "chat")
+    assert.equal(calls.length, 1)
+  })
+})
+
+test("non-JSON gateway failures remain visible without changing the model or caching failure", async () => {
+  await exercise(() => new Response("<html>gateway unavailable</html>", { status: 503 }), async calls => {
+    const d = await client()
+    for (let i = 0; i < 2; i += 1) {
+      const res = await send(d)
+      assert.equal(res.status, 503)
+      const payload = await res.json()
+      assert.equal(payload.error.code, "upstream_http_error")
+      assert.match(payload.error.message, /gateway unavailable/)
+    }
+    assert.equal(calls.length, 2)
+    assert.ok(calls.every(c => c.url === CHAT && c.json.model === MODEL))
   })
 })
 
