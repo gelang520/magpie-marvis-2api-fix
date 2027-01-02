@@ -1,6 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { loaderHook } from "../src/hooks/loader.mjs"
+import { providerModels, staticModels } from "../src/context.mjs"
 
 const CHAT = "https://yybadaccess.3g.qq.com/v1/chat/completions"
 const MESSAGES = CHAT.replace("chat/completions", "messages")
@@ -195,4 +196,39 @@ test("invalid endpoint setting produces a configuration error before network acc
     assert.equal((await res.json()).error.code, "invalid_endpoint_mode")
     assert.equal(calls.length, 0)
   })
+})
+
+test("explicit messages slots start at messages and never replace the requested model", async () => {
+  for (const model of ["main-auto", "observation-compress-model"]) {
+    await exercise(c => c.url === MESSAGES ? ok() : blocked(), async calls => {
+      const res = await send(await client(), { model })
+      assert.equal(res.status, 200)
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].url, MESSAGES)
+      assert.equal(calls[0].json.model, model)
+      assert.equal(res.headers.get("x-marvis-requested-model"), model)
+    })
+  }
+})
+
+test("explicit endpoint settings override a model's preferred endpoint", async () => {
+  await exercise(() => ok(), async calls => {
+    await send(await client(account(), { endpointMode: "chat" }), { model: "observation-compress-model" })
+    assert.deepEqual(calls.map(c => c.url), [CHAT])
+  })
+})
+
+test("observation is a separate text-only model with an unknown context limit", () => {
+  const config = staticModels()["observation-compress-model"]
+  const provider = providerModels()["observation-compress-model"]
+  assert.ok(config)
+  assert.ok(provider)
+  assert.equal(config.apiId, "observation-compress-model")
+  assert.equal(provider.api.id, "observation-compress-model")
+  assert.equal(config.limit.context, 0)
+  assert.equal(provider.limit.context, 0)
+  assert.equal(config.attachment, false)
+  assert.equal(provider.capabilities.input.image, false)
+  assert.equal(provider.capabilities.toolcall, true)
+  assert.equal(providerModels()["deepseek-v4.1-flash-official"].api.id, "deepseek-v4.1-flash-official")
 })
