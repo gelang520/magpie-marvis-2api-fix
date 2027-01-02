@@ -11,12 +11,13 @@
 import { randomUUID } from "node:crypto"
 import { normalizeQimei36 } from "../marvis/fingerprint.mjs"
 import { endpointName, endpointUrl, endpointRoutes } from "../marvis/endpoint-route.mjs"
-import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, canonicalModelId, isUnavailableModel, SERVED_BY_SLOT, sameModelFamily, displayForFamily } from "../context.mjs"
+import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, ENDPOINT_BY_SLOT, canonicalModelId, isUnavailableModel, SERVED_BY_SLOT, sameModelFamily, displayForFamily } from "../context.mjs"
 import { llmHeaders } from "../marvis/protocol.mjs"
 import { startTiming, markHeaders, markFirst, markDone, markRouted } from "../ui/timing.mjs"
 import { ImageError, generateImages } from "../marvis/image.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
+import { withSseTerminal } from "../marvis/sse-terminal.mjs"
 
 /** 上游说「模型不行」的信号 → 404（只搁置这个模型，不打死账号） */
 const MODEL_ISSUE =
@@ -193,7 +194,7 @@ export function loaderHook(input, options = {}) {
         // 鉴权头（每次现签；loginType 6 = NAS 头，1/2 = OAuth uskey 头）
         const id = randomUUID().replace(/-/g, "")
         const model = (requestJson && typeof requestJson.model === "string" && requestJson.model) || DEFAULT_MODEL
-        const preferred = endpointMode === "auto" ? (endpointRoutes.get(creds, model, url) ?? "chat") : endpointMode
+        const preferred = endpointMode === "auto" ? (endpointRoutes.get(creds, model, url) ?? ENDPOINT_BY_SLOT[model] ?? "chat") : endpointMode
         let upstreamUrl = canRoute ? endpointUrl(url, preferred) : url
         const attempts = []
         let headers
@@ -381,6 +382,7 @@ export function loaderHook(input, options = {}) {
           const shown = wire ? (DISPLAY_BY_SLOT[wire] ?? canonicalModelId(wire)) : null
           const actualModel = String(res.headers.get("marvis-actual-model") || "").trim()
           let out = echoRequestedModel(normalizeStreaming(res), shown || wire, wire || "")
+          if (requestJson?.stream === true) out = withSseTerminal(out, requestJson.n ?? 1)
           const sameFamily = Boolean(actualModel && wire) && sameModelFamily(actualModel, wire)
           const familyDisplay = sameFamily ? displayForFamily(actualModel) : null
           const shownActual = actualModel
@@ -390,6 +392,7 @@ export function loaderHook(input, options = {}) {
           try {
             const hs = new Headers(out.headers)
             hs.set("x-marvis-endpoint", endpointName(upstreamUrl))
+            hs.set("x-marvis-requested-model", model)
             hs.set("x-marvis-actual-model", shownActual)
             if (actualModel && shownActual !== actualModel) hs.set("x-marvis-upstream-model", actualModel)
             return new Response(out.body, { status: out.status, statusText: out.statusText, headers: hs })

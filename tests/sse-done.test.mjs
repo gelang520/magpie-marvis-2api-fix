@@ -71,3 +71,29 @@ test("普通结尾（非 [DONE]）原样不动", async () => {
   const text = await fetchBody(['data: {"model":"DeepSeek-V4.1flash-1017","choices":[]}'])
   assert.equal(text, 'data: {"model":"DeepSeek-V4.1flash-1017","choices":[]}')
 })
+
+test("a completed OpenAI stream gets a missing terminal marker", async () => {
+  const chunks = [
+    'data: {"model":"observation-compress-model","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n\n',
+    'data: {"model":"observation-compress-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+    'data: {"choices":[],"usage":{"completion_tokens":1}}\n\n',
+  ]
+  const text = await fetchBody(chunks)
+  assert.equal(text, chunks.join("") + "data: [DONE]\n\n")
+})
+
+test("a truncated stream is not marked complete", async () => {
+  const body = 'data: {"choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}\n\n'
+  assert.equal(await fetchBody([body]), body)
+})
+
+test("native tool-call endings and split CRLF frames get one terminal marker", async () => {
+  const body = 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\r\n\r\n'
+  const text = await fetchBody([body.slice(0, 20), body.slice(20, -3), body.slice(-3)])
+  assert.equal(text, body + "data: [DONE]\n\n")
+})
+
+test("an error event after a finish does not get a successful terminal marker", async () => {
+  const body = 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\nevent: error\ndata: {"error":{"message":"interrupted"}}\n\n'
+  assert.equal(await fetchBody([body]), body)
+})

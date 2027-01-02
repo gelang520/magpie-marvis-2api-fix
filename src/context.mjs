@@ -112,7 +112,7 @@ const TABLE = [
   ["hunyuan-turbos-vision", "HY-Vision-2.0-instruct", 32_000, { vision: true }],
 
   // ── 2026-12-17 新放出（原不在 TABLE，实测 200）───────────────
-  ["main-auto", "main-auto", 200_000, { reasoning: true, tools: true }],
+  ["main-auto", "main-auto", 200_000, { reasoning: true, tools: true, endpoint: "messages" }],
   ["file-auto", "file-auto", 200_000, { reasoning: true, tools: true }],
   ["computer-auto", "computer-auto", 200_000, { reasoning: true, tools: true }],
   ["browser-auto", "browser-auto", 200_000, { reasoning: true, tools: true }],
@@ -147,7 +147,14 @@ const TABLE = [
   //    实测（HK，2026-12-22 19:4x）：槽位 → 200，响应 model = deepseek-v4-flash-volcengine。
   //    ⚠ 纯文本：给图片会瞎猜颜色或干脆挂住（2x2 蓝图 40s 超时），不要当视觉模型用。
   ["deepseek-v4-flash-volcengine", "deepseek-v4-flash-volcengine", 1_000_000, { reasoning: true, tools: true, efforts: ["low", "high", "max"] }],
+
+  // Explicit internal slot; 0 means unknown capacity, not DeepSeek's advertised 1M.
+  ["observation-compress-model", "observation-compress-model", 0, { reasoning: true, tools: true, endpoint: "messages" }],
 ]
+
+export const ENDPOINT_BY_SLOT = Object.freeze(
+  Object.fromEntries(TABLE.filter(([, , , cap]) => cap.endpoint).map(([slot, , , cap]) => [slot, cap.endpoint])),
+)
 
 /**
  * 旧版存量的模型 ID 别名。
