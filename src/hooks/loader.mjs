@@ -25,8 +25,8 @@ const RISK_BLOCK = /4100404|风控拦截/
 const AUTH_EXPIRED = /4100403|登录态过期|未登录/
 
 
-function errorResponse(status, code, message, headers = {}) {
-  return new Response(JSON.stringify({ error: { type: "upstream_error", code, message } }), {
+function errorResponse(status, code, message, headers = {}, details = {}) {
+  return new Response(JSON.stringify({ ...details, error: { type: "upstream_error", code, message } }), {
     status,
     headers: { "content-type": "application/json", ...headers },
   })
@@ -355,6 +355,21 @@ export function loaderHook(input, options = {}) {
               "请求保留完整历史、system 和工具定义。仅凭此响应还需进一步核实账号权限、端点策略或请求内容。" +
               `上游原文 ${text.replace(/\s+/g, " ").slice(0, 300)}。问题记录 https://github.com/gelang520/magpie-marvis-2api-fix/issues 。`,
             { "x-marvis-endpoint": endpointName(upstreamUrl) },
+          )
+        }
+        if (response.status >= 500) {
+          let upstream = null
+          try { upstream = JSON.parse(text) } catch { /* Non-JSON gateway errors still need a standard error envelope. */ }
+          const details = upstream && typeof upstream === "object" && !Array.isArray(upstream) ? upstream : {}
+          const businessCode = typeof details.code === "number" || typeof details.code === "string" ? String(details.code) : ""
+          attempts.push(`${endpointName(upstreamUrl)}=${response.status}${businessCode ? "/" + businessCode : ""}`)
+          return errorResponse(
+            response.status,
+            businessCode === "5104002" ? "upstream_rpc_error" : "upstream_http_error",
+            `Marvis 上游服务失败，模型 ${model}，端点结果 ${attempts.join(", ")}。` +
+              "没有自动切换模型，也没有裁剪输入历史。上游原文：" + text.replace(/\s+/g, " ").slice(0, 300),
+            { "x-marvis-endpoint": endpointName(upstreamUrl) },
+            details,
           )
         }
         return response

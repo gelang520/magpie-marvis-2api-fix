@@ -1,4 +1,4 @@
-# Marvis 修复版 0.6.1-fix8
+# Marvis 修复版 0.6.1-fix9
 
 更新日期为 2027-01-02。基于 [try2223/magpie-marvis-2api](https://github.com/try2223/magpie-marvis-2api) 的 `6ff9eec2e911` 整理，通过本公开仓库分发，沿用 MIT 许可。
 
@@ -35,7 +35,7 @@ https://github.com/gelang520/magpie-marvis-2api-fix
 magpie plugin add github:gelang520/magpie-marvis-2api-fix
 ```
 
-已安装用户在插件管理中检查更新并重载插件，随后核对版本为 `0.6.1-fix8`。GitHub 源跟踪默认分支的提交。本修复版通过 GitHub 分发，没有发布到上游同名 npm 包。
+已安装用户在插件管理中检查更新并重载插件，随后核对版本为 `0.6.1-fix9`。GitHub 源跟踪默认分支的提交。本修复版通过 GitHub 分发，没有发布到上游同名 npm 包。
 
 包名保持 `magpie-marvis-2api`，供应商 ID 保持 `marvis`，原有账号和路由继续使用。
 
@@ -65,6 +65,8 @@ OAuth 账号可以继续使用原有固定设备配置，优先级为账号文�
 `endpoint_access_denied` 会列出真实的端点结果，例如 `chat=403/4100406, messages=403/4100406`，同时保留上游原文。这个结果说明当前账号、模型和报文在两个端点都收到 403，进一步归因需要上游权限及请求证据。
 
 若兼容端点对所选模型返回 `5104002`，插件保留该 RPC 故障。上游的 `main-auto` 等内部槽位可能对应其他模型，修复版保持调用方选择，避免自动切换后继续显示原模型名。
+
+上游 5xx 错误统一附加宿主可识别的 `error.message`，保留实际 HTTP 状态、原有 JSON 字段和业务码。`5104002` 标记为 `upstream_rpc_error`，其他 5xx 标记为 `upstream_http_error`，并列出实际经过的端点，避免号池只显示笼统的 `Upstream HTTP 500`。
 
 普通内容过滤响应继续返回 403，登录过期返回 401，额度耗尽返回 429，模型不可用返回 404。上下文容量不足返回 `context_overflow`，并说明输出预算重试结果。
 
