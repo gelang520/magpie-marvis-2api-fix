@@ -126,14 +126,14 @@ const TABLE = [
   ["kimi-k2.5", "kimi-k2.5", 200_000, { reasoning: true, tools: true, vision: true }],
   ["memory-compress", "memory-compress", 32_000, {}],
 
-  // ── 2026-12-17 17:3x 补漏：妖火用户说的「deepseek 那个 official」就是它
+  // ── 2026-12-17 补漏：「deepseek 那个 official」这个官方通道槽位
   //    实测上游 200，返回体 model 字段是 "deepseek-v4.1-flash-official"（不带日期，
   //    所以无法从响应判断是 1017 还是 1214；官方通道名就是这个）。
   ["deepseek-v4.1-flash-official", "deepseek-v4.1-flash-official", 1_000_000, { reasoning: true, tools: true, vision: true }],
 
   // ── 2026-12-21 新槽位：hy4（上游独立模型，与 hy3-preview-agent-real 的 hy4-flash 不是同一个）
   //    实测（HK，2026-12-21 05:2x）：槽位 hy4 → 200，响应体 model = "hy4"
-  //    能力（社区 Marvis-proxy 实测）：识图 / 工具 / reasoning；上下文 1M 来自腾讯云 TokenHub 的 Hy4 说明
+  //    能力：识图 / 工具 / reasoning；上下文 1M（腾讯云 TokenHub 的 Hy4 说明）
   ["hy4", "hy4", 1_000_000, { reasoning: true, tools: true, vision: true }],
 
   // ── 2026-12-21 文生图模型（走 A2A vedas.image，不是 chat 模型）
@@ -148,9 +148,6 @@ const TABLE = [
   //    ⚠ 纯文本：给图片会瞎猜颜色或干脆挂住（2x2 蓝图 40s 超时），不要当视觉模型用。
   ["deepseek-v4-flash-volcengine", "deepseek-v4-flash-volcengine", 1_000_000, { reasoning: true, tools: true, efforts: ["low", "high", "max"] }],
 ]
-
-/** 图像生成模型的槽位/显示名（同一字符串）：magpie 按 id 里的 "image" 识别插件供图 */
-export const IMAGE_SLOT = "marvis-image"
 
 /**
  * 旧版存量的模型 ID 别名。
@@ -209,116 +206,7 @@ export const FIRST_LINE_OPTION_KEY = "提示词首行替换"
  */
 export const FIXED_QIMEI_OPTION_KEY = "固定QIMEI36"
 
-export const PLUGIN_OPTIONS = Object.freeze([
-  Object.freeze({
-    key: "system_to_user",
-    label: "Fold system into a user message before sending",
-    labels: {
-      zh: "发送前把 system 折成 user 消息",
-      "zh-TW": "傳送前把 system 折成 user 訊息",
-    },
-    default: true,
-    placement: "top",
-    confirm: "上游自 2026-12-28 起拒绝任何非空 system 消息（403 4100406）。开启后发送前先把整段 system 折成最前面一条 user 消息；关掉则不折、原样带着 system 发送。",
-    confirms: {
-      zh: "发送前会把整段 system 折成最前面一条独立 user 消息（内容不改）。关掉则不折、原样带着 system 发送。",
-    },
-  }),
-
-  Object.freeze({
-    key: "official_system_fallback",
-    label: "Retry with official Marvis prompt (403)",
-    labels: {
-      zh: "仍被拒时改用官方 system 模板",
-      "zh-TW": "仍被拒時改用官方 system 模板",
-    },
-    default: true,
-    placement: "top",
-    confirm: "前面的首行改写 / system 降级都被拒时，会用逐字官方 Marvis system 模板重试一次；模板自带 Marvis 身份，会覆盖调用方提示词。",
-    confirms: {
-      zh: "前面的首行改写 / system 降级都被拒时，会用逐字官方 Marvis system 模板重试一次；模板自带 Marvis 身份，会覆盖调用方提示词。",
-    },
-  }),
-
-  Object.freeze({
-    key: "tools_pack",
-    label: "Pack and send the tool bundle",
-    labels: {
-      zh: "打包发送工具包",
-      "zh-TW": "打包傳送工具包",
-    },
-    default: true,
-    placement: "top",
-    confirm: "上游 2026-12-31 起 tools 数量 ≥3 就回 403 4100406（issue #45）；2027-01-01 起部分受限账号只要 tools 非空就 403，只放行唯一一个 invoke_mcp_tool。开启后把全部工具（含原原生位）打包进唯一的 invoke_mcp_tool，tools 总数恒为 1；工具描述会从结构化 schema 变成文本，选工具/填参数准确率可能略降。",
-    confirms: {
-      zh: "开启后全部工具打包进唯一的 invoke_mcp_tool（tools 总数 = 1），响应侧拆回原工具名与参数。工具描述变成文本，准确率可能略降。",
-    },
-  }),
-
-  Object.freeze({
-    key: "tools_bridge",
-    label: "Text tool bridge when tools are rejected",
-    labels: {
-      zh: "工具被拒时改用文本桥接",
-      "zh-TW": "工具被拒時改用文字橋接",
-    },
-    default: true,
-    placement: "top",
-    confirm: "上游 403 拒绝带 tools 的请求时，去掉 tools 重试一次：把工具定义和调用格式写进最后一条用户消息，再从回复文本里解析 <tool_call> 还原成原生工具调用。工具准确率会低于原生调用。",
-    confirms: {
-      zh: "上游 403 拒绝带 tools 的请求时，去掉 tools 重试一次：把工具定义和调用格式写进最后一条用户消息，再从回复文本里解析 <tool_call> 还原成原生工具调用。",
-    },
-  }),
-
-  Object.freeze({
-    key: "first_line_sanitize",
-    label: "Clean blocked first lines before sending",
-    labels: {
-      zh: "发送前清洗被上游拉黑的首行（推荐）",
-      "zh-TW": "傳送前清洗被上游封鎖的首行（推薦）",
-    },
-    default: true,
-    placement: "top",
-    confirm: "命中上游黑名单的首行（如 You are a helpful assistant. / Claude Code / Cursor）会在本地被换成通用句，不再先撞一次 403。",
-    confirms: {
-      zh: "命中上游黑名单的首行（如 You are a helpful assistant. / Claude Code / Cursor）会在本地被换成通用句，不再先撞一次 403。",
-    },
-  }),
-
-  Object.freeze({
-    key: "first_line_fallback",
-    label: "Rewrite the first line when the upstream refuses it (403)",
-    labels: {
-      zh: "被上游拒绝时改写首行（403 时兜底重发）",
-      "zh-TW": "被上游拒絕時改寫首行（403 時兜底重發）",
-    },
-    default: true,
-    placement: "top",
-  }),
-
-  Object.freeze({
-    key: "first_line_always",
-    label: "Rewrite the first line of every request",
-    labels: { zh: "每个请求都改写首行（文本在「选项」里）" },
-    default: false,
-    placement: "top",
-    confirm: "Every request will have its system prompt's first line replaced, including the ones that would work as they are.",
-    confirms: {
-      zh: "之后每个请求的 system 首行都会被换掉，包括本来能正常通过的那些。",
-    },
-  }),
-
-  Object.freeze({
-    key: "qimei_fresh",
-    label: "New QIMEI36 per request (fallback · not advised)",
-    labels: {
-      zh: "每请求新 QIMEI36（备用·不建议开启）",
-      "zh-TW": "每請求新 QIMEI36（備用·不建議開啟）",
-    },
-    default: false,
-    placement: "top",
-  }),
-])
+export const PLUGIN_OPTIONS = Object.freeze([])
 
 /**
  * 槽位「应该」服务哪个上游模型名 —— 自查探针与测试共用。
@@ -360,10 +248,6 @@ export const SERVED_BY_SLOT = Object.freeze({
  * 改成了槽位名本身，hy3-preview-agent 从 ga-260731 改成 deepseek-v4-flash-volcengine，
  * 当时的静态名单没跟上，面板就把它们误判成 moved）。
  */
-export const KNOWN_WIRE_MODELS = Object.freeze(
-  Array.from(new Set(["default", "hy3", ...Object.values(SERVED_BY_SLOT)].filter(Boolean))),
-)
-
 /**
  * 上游对同一模型会按后端节点返回不同尾缀（official / external / h20 / volcengine …）。
  * 同一个「家族」内的名字是同一个模型跑在不同集群上，不能当成"换了模型"。
@@ -380,21 +264,6 @@ export const MODEL_FAMILY_SUFFIX =
 /** 去掉节点尾缀后，再抹平 `-` `.` `_` 之类差异（`V4.1flash` 与 `v4.1-flash` 要能对上） */
 function squash(name) {
   return String(name ?? "").toLowerCase().replace(MODEL_FAMILY_SUFFIX, "").replace(/[^a-z0-9]+/g, "")
-}
-
-export function modelFamily(name) {
-  const raw = String(name ?? "").toLowerCase()
-  const strict = raw.replace(MODEL_FAMILY_SUFFIX, "")
-  if (KNOWN_MODEL_FAMILIES.has(strict)) return strict
-  const squashed = squash(raw)
-  if (KNOWN_MODEL_FAMILIES_SQUASHED.has(squashed)) return squashed
-  // 上游新增了没见过的节点尾缀（如 -h200）：只要去掉最后一段后是已知家族，也算同族，
-  // 这样新节点不会被误判成「换了模型」。
-  const loose = strict.replace(/-[a-z0-9]+$/i, "")
-  if (loose !== strict && KNOWN_MODEL_FAMILIES.has(loose)) return loose
-  const looseSq = squash(loose)
-  if (loose !== strict && KNOWN_MODEL_FAMILIES_SQUASHED.has(looseSq)) return looseSq
-  return squashed
 }
 
 /** 两个名字是不是同一家族的同一个模型（允许 official/external/h20 之类尾缀差异） */
