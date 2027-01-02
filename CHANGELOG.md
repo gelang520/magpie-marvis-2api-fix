@@ -1,76 +1,121 @@
-## 0.5.11-fix7 - 2027-01-01（社区修复版）
+## 0.6.1-fix8 - 2027-01-02
 
-合并上游 0.5.12–0.5.16 的全部逻辑到 0.5.11-fix6 的修复版骨架上，针对「纯 user 请求也被 403 4100406 拒、旧版只有四级兜底且越兜越像机器人」这次故障。
+- 合并上游 `6ff9eec2e911` 的 0.6.1 源码与 NAS 登录、首字计时功能。
+- 移除首行改写、system 折叠、官方提示词追加、工具打包与文本桥接，原始历史和原生工具定义完整转发。
+- `endpointMode=auto` 默认先请求 `/v1/chat/completions`，仅在 403 / 4100406 时用同一模型和同一请求体重试 `/v1/messages` 一次。
+- 只记住成功端点，按账号、凭据、模型与网关隔离，30 分钟失效并限制为 512 项。删除跨账号 60 秒失败短路缓存。
+- 兼容端点失败后保留实际 HTTP 状态及上游业务码，停止把 4100406 直接判断为设备或出口 IP 风控。
+- 移除上游 0.6.0 首启删除 OAuth 账号的迁移，以及 0.6.1 自动裁剪历史和 RPC 故障时自动切换其他模型的行为。
+- 上下文超限仅减少输出预算并在当前选中的端点重试，输入历史完整保留。继续支持插件选项 `固定QIMEI36`。
+- 新增端点重试、账号隔离、凭据轮换、缓存过期与容量、大历史和原生工具保留、服务启动账号保留回归测试。
+- 本地验证共 258 项测试，230 通过、28 项真实凭据测试跳过、0 失败。插件检查 42 项通过，打包清单 129 个文件。
+- 线上状态以实际部署和真实上游复测结果为准，本地模拟通过不等于上游权限恢复。
 
-- 发送前 system→user 折叠（`system_to_user`，默认开）：第一发请求就把整段 `system` / `developer`（含 Anthropic 顶层 `system`、Responses `instructions`）折成最前面一条独立 user 消息并删掉 system 字段，首条 user 前垫常量 `（以下为本次会话的设定与背景信息）`；原内容完整保留。老装首次启动强制写为开启。
-- 设备级请求闸门 `src/marvis/request-gate.mjs`：同一设备（guid / openid）最多 2 个请求在飞、10 秒内最多 5 次发起，排队最多 10 秒，超时返回 `429 request_busy`；替代上游 0.5.13 之前与本地 fix 版各自维护的 4100404 分级冷却（10/20/40/80/120 分钟全部移除，撞到直接 `429 risk_blocked`，`Retry-After: 3`）。删除 `tests/cooldown.test.mjs`。
-- 工具全量打包 `src/marvis/tool-pack.mjs`（`tools_pack`，默认开）：请求里带 ≥1 个工具就把全部工具打包进唯一的 `invoke_mcp_tool`（`tools` 总数恒为 1），响应侧流式 / 非流式 / 多轮历史拆包还原原工具名与原参数。
-- 工具被拒文本桥接 `src/marvis/tool-bridge.mjs`（`tools_bridge`，默认开）：带工具的请求仍被 403 拒时，去掉 `tools` 用文本协议重试一次，响应里的 `<tool_call>{...}</tool_call>` 还原成原生 `tool_calls`（客户端要流式则合成 SSE）。
-- 上下文超限自动降输出预算：`looksLikeContextOverflow` 命中「输入与申请的输出预算超过模型总上下文容量」时，把 `max_tokens` / `max_completion_tokens` 降到 `contextOverflowCap()`（默认 8192，下限 1024）重试一次；仍超限返回 502 `context_overflow`，文案说明已自动降低输出预算重试一次仍被拒。
-- 流式 SSE 结尾 `data: [DONE]` 补齐终止空行（修 okhttp-sse 客户端 `byteCount < 0`）。
-- 官方 system 兜底 `withOfficialSystemFallback` 收拢全部 system / developer / `instructions` / 顶层 `system` 成一条官方模板开头的 system（issue #47）。
-- 保留修复版自有能力：插件选项 `固定QIMEI36`（含 `qimei36` / `QIMEI36` 别名）与 `qimei_fresh`；首行三级链 `first_line_sanitize` → `first_line_fallback` → `first_line_always` 与「提示词首行替换」选项 / 面板「首行文本」；403 分支诊断 `contentFilterHint(fallback, hadSystem)`，文案链接指向 gelang520 issue；官方模板作为第四级 `official_system_fallback` 排在 system→user 降级之后。
-- 403 四级顺序：① `tools_bridge`（仅带工具请求）→ ② `first_line_fallback` 换句 / `first_line_always` 备选句 → ③ `system_to_user` 降级 → ④ `official_system_fallback` 官方模板。同签名 60 秒短路缓存记录 `{ at, fallback, hadSystem }`，文案带「上次兜底：…」。
-- 线上取证（2027-01-01，服务器 103.143.231.105:3065，插件 0.5.11-fix6）：22:01 / 22:03 宿主对 `deepseek-v4.1-flash-official` 一次请求扇出 attempts=12，12 个账号全部 403 / 429；`95d98f5d` 单号打返回 429 `risk_blocked` 4100404，`fdaf3b6d` 出口 `182.44.28.14:12042` 连不上 `yybadaccess.3g.qq.com`。09:12–09:15 官方模板兜底还能 200，22:01 起官方模板兜底也 403。结论：上游对这批账号的设备指纹 / 出口 IP 风控收紧，12 号扇出放大风控。
-- `system_to_user` 语义：开（默认）= 发送前折叠，第一发就没有 system；关 = 首发原样带 system，403 后仍按三级兜底依次换兜底首行 / always 备选句、把 system 降级为独立 user、再用官方模板重试。`first_line_always` 需关闭 `system_to_user` 才看得到 system 首行改写效果。
-- 测试适配：`tests/always-mode-fallback.test.mjs` 的 always / blocked 用例显式传 `system_to_user: false`，并把「换句后仍 403」的预期改为继续降级 system→user；`tests/loader-model-support.test.mjs` 两条 blocked 用例预期改为「换兜底首行 → 仍 403 再降级 system→user」；`tests/fallback-cascade.test.mjs` 重写为 5 条覆盖默认折叠与四级链路；`tests/plugin-options.test.mjs` 选项键扩为 8 条。
-- 本地验证：`node --test` 312 项，284 通过，28 跳过，0 失败；`node scripts/check.mjs` 42 项通过，0 警告，0 失败。
-- 线上部署与复测（2027-01-01 22:52，服务器 103.143.231.105:3065）：GitHub `gelang520/magpie-marvis-2api-fix` main 推到 `6b54dee129e9`，公开仓库，Agent2API 安装结果为 `version: 0.5.11-fix7`，插件 22:52:19 就绪；线上选项 `first_line_always` / `first_line_fallback` / `first_line_sanitize` / `official_system_fallback` / `system_to_user` 为开，`qimei_fresh` 为关，`tools_pack` / `tools_bridge` 落盘为开。22:52:39 用纯 user、无 system、无 tools 的 `deepseek-v4.1-flash-official` 流式请求复测：插件按新逻辑先发送前折叠，上游 403，再补官方 Marvis system 模板重试，仍 403，日志 `403 非法请求 fallback=official_system_still_blocked body={"code":4100406,"msg":"非法请求"}`；宿主随后扇出到其余 11 个账号，被同签名 60 秒短路缓存本地吸收，未再放大上游请求。22:55 临时打开 `qimei_fresh` 每请求现申请 QIMEI36 复测，首发折叠与官方模板两次仍 403，随后恢复 `qimei_fresh=false`。`fdaf3b6d` 的出口代理 `182.44.28.14:12042` 连不上 `yybadaccess.3g.qq.com`，已改为直连（PATCH 200），12 个账号保持启用。结论：插件侧 0.5.12–0.5.16 的发送前折叠、请求闸门、工具打包 / 桥接、降预算与四级兜底均已上线生效，但上游对这批账号的设备指纹 / 出口 IP 风控仍在，纯 user 与官方模板都被 4100406 拒绝，需要零请求静置一段时间或更换出口网络后再单账号验证。
+## 0.6.1 — 2027-01-02
 
-## 0.5.11-fix6 - 2027-01-01（社区修复版）
+**新增「首字计时」：慢在哪一眼看出来**
 
-- 新增第四级 403 兜底 `official_system_fallback`（默认开）：首行改写、`system_to_user` 降级仍返回 403 4100406，或请求本身只有 user 消息时，把请求里的全部 system / developer / `instructions` / 顶层 `system` 收拢成一条以官方 Marvis system 模板开头的 system 消息重试一次；纯 user 请求在最前面补一条官方 system。官方模板正文位于 `src/marvis/official-system.mjs`，逐字取自上游 0.5.16（3529 字），正文未改。成功时按 `official_system` 记录并交给 `finalizeResponse(normalizeStreaming(...))`；仍被拒记为 `official_system_still_blocked`；发出阶段异常记为 `official_system_failed`。
-- 插件选项新增 `official_system_fallback`（英文 label `Retry with official Marvis prompt (403)`，中文 label「仍被拒时改用官方 system 模板」，`placement: "top"`，默认开，带确认文案）。该模板自带 Marvis 身份与拒答话术，会覆盖调用方人格，只在前面几级兜底全部失败后触发。
-- 403 诊断文案同步区分第四级结果：无 system 的纯 user 分支写明「与『系统提示词首句被当成身份指纹』无关」、插件已补官方模板重试一次、拦截点在上游设备指纹 / 出口 IP 风控；原本带 system 的分支写明四层均已执行。60 秒同签名短路缓存同时记录 `hadSystem`，纯 user 请求的短路文案沿用同一分支。
-- 新增 `tests/official-fallback.test.mjs` 5 条：多条 system / developer 合并、messages 与顶层 system 同时收拢、Anthropic 顶层 system 加前缀、Responses `instructions` 加前缀、纯 user 请求补官方 system。更新 `tests/always-mode-fallback.test.mjs`、`tests/fallback-cascade.test.mjs`、`tests/loader-model-support.test.mjs`、`tests/plugin-options.test.mjs` 覆盖四级链路、缓存与开关。
-- 线上取证（2027-01-01，部署 fix6 之前，服务器 103.143.231.105:3065，插件 0.5.11-fix5）：07:00–07:02 尚有 11 条 Marvis 200，落点为同族 `deepseek-v4.1-flash-official → deepseek-v4.1-flash-external`；07:05:52 起持续 403 `4100406 非法请求`，到 08:53 已约 1 小时 48 分。08:48 用纯 user、无 system、无 tools 的最小请求复测，宿主扇出到 12 个账号（各走不同出口）全部 403；08:49–08:53 单账号隔离复测：`5f6dcb69` 经 `36.138.155.49:12008` 返回 403，改直连仍 403；`95d98f5d` 经 `36.134.25.103:12001` 仍 403。同期本地 QIMEI / uskey 探针 337 ms 拿到 36 位 qimei 与 504 字 uskey，插件错误日志无 qimei 失败行，12 个账号均已恢复启用。结论：这次 403 与首行、密钥、登录态无关，也不是单个出口 IP 或多号并发导致，拦截点在上游对这批账号的设备指纹 / 出口 IP 持续风控；fix6 的官方模板兜底是插件侧尚未实测的下一层手段。
-- 本地验证：`node --test` 282 项，254 通过，28 跳过，0 失败；`node scripts/check.mjs` 42 项通过，0 警告，0 失败。
+- 每次请求记录三项耗时：造头（含 OAuth 号现申请 qimei 的网络往返；NAS 方式登录接近 0）、首字（上游第一块数据到达）、总耗时
+- 页面新增「首字计时（最近 40 次）」板块：表格显示时间 / 模型 / 造头 ms / 首字 ms / 总 ms / 流式 / 工具数 / 状态，首字 ≥ 2s 标黄
+- journal 日志默认关闭；页面勾「写 journal 日志」或设 `MARVIS_TIMING=1` 后，每次请求打一行：
+  `[marvis] 计时 hdr=2ms first=1043ms total=1280ms model=… stream=1 tools=80 status=ok`
+- 计时只记时间戳与模型名，不记 prompt / 参数内容
+- 计时表新增「路由」列：上游回的 `marvis-model-level`（L1 / L2，悬停看 `marvis-routed-model`）——
+  落到 L1 的请求更容易返回 5104002 / 需要换槽重发
 
-## 0.5.11-fix5 - 2027-01-01（社区修复版）
+## 0.6.0 — 2027-01-02
 
-- 修复无「Marvis」页的 WebUI 宿主（如 Agent2API 3.7.10）无法配置固定设备码的问题：插件钩子的「选项」JSON 新增 `固定QIMEI36` 键（同时兼容 `qimei36` / `QIMEI36` 别名），填 36 位十六进制即可作为全局默认 QIMEI36，留空或格式不合格时继续走原有文件 / 每请求申请路径。
-- 固定设备优先级明确为：`marvis-qimei36.json` 的账号级 `byOpenid[openid]` > 同一文件的全局 `qimei36` > 插件选项 `固定QIMEI36`；插件开关 `qimei_fresh` 打开时仍全部忽略、强制每请求新申请。`pairOf()` 负责用同源固定 QIMEI36 现签 uskey（504 字符），`loader.mjs` 在每次上游调用前把 `qimeiFixed` 传入 `llmHeaders()`。
-- `fingerprint.mjs` 导出 `normalizeQimei36()` 统一做去空白、转小写与 36 位 hex 校验；`fixedQimei36(openid, fallback)` 与 `pairOf(busInfo, guid, { fresh, fixed })` 增加 fallback / fixed 参数，旧调用方式保持兼容。
-- 线上故障定位（2027-01-01，服务器 103.143.231.105:3065，插件 0.5.11-fix4）：读回设置发现 `providerOptions.marvis.qimei_fresh=true`，同时 `qimei_fresh` 被打开且 12 个账号扇出，触发上游按设备指纹的 403 / 4100406「非法请求」。WebUI 无 Marvis 页，无法通过 3439 端口写固定设备码；本版把固定 QIMEI36 配置入口放进插件「选项」。
-- 新增 `tests/qimei-option.test.mjs` 5 条回归用例：QIMEI36 归一化与非法值忽略、选项 fallback 与文件 / 账号优先级、`pairOf` 同源 uskey 与 `fresh` 否决、选项对象与 JSON 字符串形态进入上游 `Ual-Access-MarvisExt` 请求头。
-- 本地验证：`node --test` 277 项，249 通过，28 跳过，0 失败；`node scripts/check.mjs` 42 项通过，0 警告，0 失败。
+**直通版 + 账号三档自动分流 + NAS 方式登录（不用 qimei36）**
 
-## 0.5.11-fix4 - 2027-01-01（社区修复版）
+上游现在按账号判断：同一个请求，有的号正常、有的号被拒（该号的文生图、钱包等接口仍可用）。
+0.5.x 那套兜底（三级 system 降级、官方模板、首行改写、文本工具桥接、探针、开关）对它已经没用，这个版本把它们全删了。
 
-- 403 诊断按实际兜底分支输出：`not_applicable`（请求里没有 system/developer 消息，没有首行可改写）不再套用「系统提示词首句被当成身份指纹」文案，改为说明这次拦截与首行无关、指向设备指纹 / 出口 IP 风控，并建议先停几分钟、在面板「Marvis QIMEI36」换一枚设备码或换网络出口；`retried_still_blocked`、`retried_system_to_user_still_blocked`、`system_to_user_failed` 各自附带已执行的兜底步骤与下一步排查方向。错误状态仍是 `403 content_filtered`，结尾的 `兜底：…` 字段格式不变。
-- 同签名 60 秒本地短路的提示同步改用同一套分支文案，保留「上次兜底：…」「兜底：skipped」「本地短路」字段。
-- 修正 `hasRewritableSystem`：system/developer 消息的 content 为 `[{type:"text",text}]` 或 `{text}` 形态时同样判为可改写。此前只认字符串，数组形态会被误判成 `not_applicable`，并跳过 `first_line_always` 的换句重试。
-- 修正 `firstLineInBody`：同时识别 `developer` 角色，并用 `textOfContent` 读取字符串 / 数组 / `{text}` 三种 content。此前 developer 消息或数组 content 读出的首行为空串，首行已经等于自写首行时还会白发一次同样的换句重试。
-- `package.json` 的 `optionsExample` 换成与插件选项一致的新形状 `{"提示词首行替换": "…"}`，示例句与内置通用句一致、不含任何 agent 产品名；`magpie.options` 的默认示例句同步改为该通用句。
-- 新增 5 条回归用例（`tests/always-mode-fallback.test.mjs` 第 4–8 条）：纯 user 请求的 `not_applicable` 诊断、system 数组 content 的 always 换句重试、developer 首行相同不重复重试、developer + 数组 content 的 always 改写与换句、`retried_still_blocked` 诊断。这 5 条在 0.5.11-fix3 的 loader 上全部失败，在 0.5.11-fix4 上全部通过。
-- 线上实测（2027-01-01，服务器 103.143.231.105:3065，模型 `deepseek-v4.1-flash-official`）：仅含一条 `user:"hi …"`、115 字节、没有 system 的请求同样返回 403 / 4100406「非法请求」；带通用句 system（260 字节）、system 为内容数组（288 字节）、developer 角色（291 字节）也全部 403。宿主日志显示同一请求被扇出到约 11–12 个账号，每个账号都在约 0.03 秒内返回 4100406，同一时段其它模型请求正常完成。结论：这一轮 4100406 的拦截点在设备指纹 / 出口 IP，不在 system 首行；插件已按实际情况给出诊断，并保留原有三级首行兜底。
-- 同步复测（2027-01-01 06:44，同一服务器已运行 0.5.11-fix4）：同一组四种请求（115 / 260 / 288 / 291 字节，各带新的 nonce）全部 200 流式返回，用时 8.9 / 2.3 / 2.7 / 2.3 秒；插件日志只记 `实际落点（同族）：deepseek-v4.1-flash-official → deepseek-v4.1-flash-external`，没有 403 与换句重试，距 06:32 的 403 约 11 分钟。说明这轮 4100406 是按设备 / 出口的限时风控，恢复后同一请求原样通过，与首行无关。
-- 本地验证：`node --test` 272 项，244 通过，28 跳过，0 失败；`node scripts/check.mjs` 42 项通过，0 警告，0 失败。
+### 直通
+- system / tools / stream / messages 原样发给上游（只做模型名归一、工具 schema 补 `type`、图片输入归一）
 
-## 0.5.11-fix3 - 2027-01-01（社区修复版）
+### 账号三档（自动探测 + 自动分流）
+- 插件每 30 分钟自动探一次每个账号，分三档：
+  - **v1 chat（白号）**：全部功能可用，所有模型都能选
+  - **仅 v1 messages（半黑）**：还能用，自动走备用通道（模型受限）
+  - **黑号**：用不了，只能换号
+- 请求按档位自动分流；页面账号卡片显示档位标签（绿 / 黄 / 红）；点「重新探测端点」立即重测并刷新额度
 
-- 修复 `first_line_always` 模式自写首行被 403 拦截后跳过首行重试的问题：现在从可用候选取一句与当前首行不同、且未命中已知黑名单的通用句重试一次；成功直接返回上游 200 并照常经过 `finalizeResponse`。
-- 首行重试继续受 `first_line_fallback` 开关控制；换句仍失败时保留原有 `system_to_user` 降级，错误文案保留 `retried_still_blocked` / `retried_system_to_user_still_blocked`。
-- 403 同签名 60 秒短路缓存改为记录上次兜底状态，短路提示附带「上次兜底：…」，保留「本地短路」与「兜底：skipped」关键字。
-- 更新选项示例与文档，替换已有上游黑名单示例句，避免复制示例后直接触发 403。
-- 新增 `tests/always-mode-fallback.test.mjs`，覆盖换句重试成功、三级链路全失败、同签名短路三条路径。
-- 本地验证：`node --test` 267 项，239 通过，28 跳过，0 失败；`node scripts/check.mjs` 42 项通过，0 警告，0 失败。
+### NAS 方式登录（login Type 6）
+- 登录方式最上面两条（QQ / 微信 扫码），扫码后把 `oauth.html?nas_token=…` 整条地址贴回来
+- **不需要 qimei36、也没有 uskey**；到期前自动续
+- 老的 OAuth 登录（login Type 1 / 2）保留，照旧走 qimei36
 
-## 0.5.11-fix2 - 2026-12-30（社区修复版）
+### 首次启动清旧号（一次性）
+- 第一次启动清掉旧版留下的 OAuth 账号，请用 NAS 方式重新登录（NAS 方式登录的账号保留）；只做一次
 
-- 修复长历史消息导致的上下文容量错误：默认模型输出预算从 `32000` 调整为 `8192`，给输入历史保留更多空间。
-- 迁移旧配置：插件识别旧版本自动留下的 `limit.output=32000` 并改为 `8192`；用户设置的 `16000`、`64000` 等其他值保留。
-- 上游返回 `3000100`、`max input token` 或上下文容量文案时，对请求中的 `max_tokens` / `max_completion_tokens` 降到 `min(8192, 当前值的一半)`，最低 `1024`，最多自动重试一次。
-- 重试仍被上下文容量拒绝时返回 `502 context_overflow`，提示缩短历史或降低输出预算；非上下文错误继续走原有错误分流。
-- 本地验证：`node --test` 264 项，236 通过，28 跳过，0 失败；`node scripts/check.mjs` 42 项通过，0 警告，0 失败。
+### 其它
+- 保留 3000100 上下文超限自动降输出预算重试；错误分流（额度耗尽换号、风控 / 登录过期提示等）
+- 页面顶部加了 Telegram 交流群入口
 
-## 0.5.11-fix1 - 2026-12-30（社区修复版）
+## 0.5.20 — 2027-01-02
 
-- 整理上游 0.5.11 的社区修复构建；首行 403 兜底、4100404 冷却、QIMEI36 配置、图片 SSRF 防护及 3000101 重试均继承自上游，不宣称为本仓库新增实现。
-- 将仓库、主页和问题反馈地址改为 `gelang520/magpie-marvis-2api-fix`，版本号设为 `0.5.11-fix1`，保留上游源码与署名。
-- 修正文档中的默认路由：首次初始化为 `order`，未设置的 `maxRPM` 补为 `15`；旧安装在尚未迁移且仍为 `rotate` 时会执行一次路由迁移。
-- 补齐安装包中的 `docs/`、`deploy/` 和第三方声明；GitHub 修复版不自动向上游同名 npm 包发布。
-- 补充公开仓库安装命令、验证范围与账号数据排除说明；本地测试为 232 通过、28 跳过、0 失败，插件检查为 42 项通过。
+**修 #63 回归 + #61 假完成 + #56 复查边界**
+
+- **#63**：tool 历史判重改为「同一轮（同一条 assistant 消息）内唯一」——跨轮复用 call id（如 `call_text_1`）不再被误报 400
+- **#61**：校验失败不再当成普通文本以 `stop` 返回（客户端会显示「任务完成」但工具没执行）：
+  - 非流式返回 **422** `{"error":{"code":"tool_bridge_invalid",…}}`；流式发 `error` 事件 + `[DONE]`
+  - 新增开关 `bridge_preamble`（默认关）：打开后允许 exec 代码块前有一段说明文字（剥掉正文后仍精确校验工具名与参数）
+- **#56 复查**：
+  - JSON Schema 校验补齐常用关键字（pattern / minLength / maxLength / min/max / multipleOf / min/maxItems / uniqueItems / const / allOf·anyOf·oneOf·not / additionalProperties 为 schema）
+  - 拒绝重复 JSON 键（`duplicate_json_key`）
+  - `tool_choice=required` 或指定函数但没调用 → 判定失败
+  - SSE 帧严格化：损坏帧、上游 `error`、意外的原生 `tool_calls`、`finish_reason≠stop`、`[DONE]` 之后还有数据、finish 之后还有正文 → 整批不交付（`tool_bridge_invalid`）
+  - 非流式：上游返回原生 `tool_calls`/`function_call`（桥接路径不应出现）→ 422
+  - 请求预检补：废弃的 `function_call` 字段、`tool_choice` 形状、`n≠1`、`parallel_tool_calls` 非布尔、Responses API 带 tools（明确说不支持）
+- 桥接成功日志只在 2xx 时打，「桥接成功」不再覆盖 422
+
+## 0.5.19 — 2027-01-01
+
+**协议预检、tool 历史状态机、流完整性（issue #56 后续）**
+
+- 新增 `protocol-contract.mjs`：发往上游之前做**请求预检**——不支持的 tool 类型（非 function 的 OpenAI 工具 / 非 Anthropic 形状）、未知消息角色、已废弃的 `functions` 字段直接 400，不出网
+- **tool 历史完整性校验**：重复 `tool_call_id`、未知/重复的 tool 结果 id、tool 调用没收齐结果就出现后续消息、结尾缺结果 → 400 `invalid_tool_history`（并行结果乱序返回仍然合法）
+- 流式桥接补**完整性判定**：必须同时收到 `finish_reason` 与 `[DONE]` 才交付 `tool_calls`；流中断则不交付，并发一条 `bridge_incomplete_stream` 错误事件
+- 推理解释（reasoning）照常实时；日志改为结构化字段（`protocol_mode` / `protocol_validation` / `validated_tool_calls` / `tool_execution_status`），不记参数原文
+- README 增加「严格校验」说明与能力兼容性矩阵
+
+## 0.5.18 — 2027-01-01
+
+**工具桥接改为 fail-closed 严格校验（issue #56）**
+
+- 只接受约定协议：整条回复必须是一个或多个完整 `exec` 代码块，`{"name","arguments"}` 信封齐全；混入正文/示例、裸 JSON、未闭合标签、DSML、`<tool_call>`、`<call N>` 等一律不产出调用（原来按参数名反推工具名、兜底抢救的逻辑已移除）
+- 工具名必须与本轮工具表精确一致（不再做包含/模糊匹配或单工具兜底）；参数按工具 JSON Schema 基础校验（type / required / properties / enum / items），不合法整批拒绝
+- 遵守 `tool_choice`（none 时不出调用；指定函数时只允许该函数）与 `parallel_tool_calls=false`（多个调用整批拒绝），约束也会写进提示词
+- 流式桥接：`reasoning_content` 照常实时；正文与调用改为流完整结束后统一校验再释放（避免前半段已执行、后半段非法）
+- 桥接复述（模型念提示词）不再产出调用；日志区分 HTTP 200 与解析结果（`桥接解析: calls=N` / `rejected=…`）
+
+## 0.5.17 — 2027-01-01
+
+**文本桥接成为主路径，并升级为流式；三级 system 兜底 + 30 分钟探针自动选起步级别**
+
+上游对部分账号「只要带 `tools` 就 403」（4100406），且对 system 的要求当天反复变。
+带工具的请求默认改走**文本桥接**：去掉 `tools`，把工具定义与调用协议写进 **system 固定前缀**，
+模型按 ````exec` 代码块输出调用，插件再还原成标准 `tool_calls`。开关 `tools_bridge`，默认开，
+关掉则工具原样随请求发出（会被 403）。
+
+- **流式桥接**：上游仍用 `stream:true`，`reasoning_content` 与正文逐帧透传，完整代码块当场翻成
+  `delta.tool_calls` 分片（半截标记留在缓冲里）；流结束时剩余缓冲走全量解析兜底
+- **协议写进 system 固定前缀**（不再追加到最后一条 user）：连续轮次逐字节一致，不破坏 DeepSeek 前缀缓存
+- **解析多层兜底**：DSML 标记归一化（`<｜｜DSML｜｜ invoke>` 之类）、裸 `parameter` 块、`<tool_call>`、
+  ` ```exec ` 代码围栏、未闭合标签、坏 JSON 抢救；工具名不在工具表时保留原名、不再乱猜成别的工具；
+  参数为空的调用丢弃；协议复述（模型念提示词）直接从正文剥掉
+- **三级 system 兜底**（每级独立开关，默认全开）：
+  ① 原 system 原样（`keep_system`）→ ② 官方 Marvis 模板**前缀**（3,535 字）+ 调用方原文（`official_system_fallback`）
+  → ③ 原 system 折成 user 消息（`system_to_user`，最后一级）
+- **探针自动选级**：每 30 分钟一次 1-token 探针确认当前放行级别，作为接下来 30 分钟的起步级别；
+  插件页面顶部显示「当前 system 起步级别」与「Tools 生效情况」（`/api/tier`）
+- 移除 `tools_pack` 开关（工具不再打包，改由 `tools_bridge` 直接折文本）
+- 官方模板兜底时把多条 system/developer 收拢成一条，避免残留导致仍然 403
+- 修复流式响应结尾 `[DONE]` 缺少空行（部分客户端报解析错误）
+- 修 `[marvis] 强制开启 system_to_user 未写入成功，下次启动再试`（#53）：npm/面板安装的插件
+  在 `magpie plugin options` 里认包名，现在路径与包名都会尝试
+- 面板开关文案与页面等级卡片同步更新（① 保留原 system / ② 官方模板前缀 / ③ 折 user）
+
 ## 0.5.15 — 2027-01-01
 
 - 上游再次收紧对部分账号的 tools 限制：这些账号只要请求里的 `tools` 非空就 403 4100406
@@ -600,9 +645,9 @@ deepseek-v4.1-flash-external」，routing 记录 100% 带 `swapped: true`。
 
 ## 0.4.14 — 2026-12-23
 
-> **本次发布 = 自 v0.3.22 起的全部变更（0.3.23 → 0.4.14 一次发出）**，并合并了社区 PR #22。逐版本明细见下方 0.3.23~0.4.13 各节。
+> **本次发布 = 自 v0.3.22 起的全部变更（0.3.23 → 0.4.14 一次发出）**，并合并了 PR #22。逐版本明细见下方 0.3.23~0.4.13 各节。
 
-### 修复（社区 PR #22，@pawamamama）：「从本机 Marvis 导入」适配客户端 1.60.38
+### 修复（PR #22，@pawamamama）：「从本机 Marvis 导入」适配客户端 1.60.38
 
 - `findPids()`：`tasklist /FO CSV` 改为**逐行解析**（原全局正则会跨行把 `"Console","1"` 的会话号 1 当成 PID，多抓出 9 个假 PID）；
   进程名表补 `MarvisHost.exe` / `sandbox_launcher.exe`
@@ -882,7 +927,6 @@ deepseek-v4.1-flash-external」，routing 记录 100% 带 `swapped: true`。
 
 - `src/hooks/methods.mjs`：手动粘贴登录 `authorize()` 时记下最近一次的 state/guid（30 分钟），
   宿主只传裸 `code`（把 state 剥掉，如 agent2api 3.7.4）时用它兜底完成换票
-  （参考 gelang520/magpie-marvis-plus 0.3.3 的同类修复）
 - `src/hooks/loader.mjs`：成功响应读上游 `marvis-actual-model` 头 —— 透出为响应头
   `x-marvis-actual-model`，落点与请求槽位不一致时日志打 `[marvis] 实际落点：… → …`
 - 测试：裸 code 登录（含只能换一次）+ x-marvis-actual-model 透出两例
@@ -998,7 +1042,7 @@ deepseek-v4.1-flash-external」，routing 记录 100% 带 `swapped: true`。
 - `TABLE` 加 `marvis-imagine`（id 含 `image`，满足 magpie 的 `DrawsID` / `ImagesAPI` 判据）；
   `capabilities.output.image = true`
 - 实测：HK 真实账号 1024×1024 约 67 秒出图（提交→轮询→产物可用）
-- README 增「文生图」一节；NOTICE.md 记录思路来源（yy158358/Marvis-proxy-public，MIT）
+- README 增「文生图」一节
 - 测试：`tests/image.test.mjs`（尺寸解析 / 提示词拼法 / ImageError）
 
 ## 0.3.5 — 2026-12-21
@@ -1007,7 +1051,7 @@ deepseek-v4.1-flash-external」，routing 记录 100% 带 `swapped: true`。
 
 - `hy4` 槽位实测上游 200，响应体 `model: "hy4"`；与 `hy3-preview-agent-real`（返回 `hy4-flash`）是两个模型
 - `TABLE` 尾部追加（前 20 条位置不动，数字下标别名不错位）；`SERVED_BY_SLOT` 登记
-- 能力：识图 / 工具 / reasoning（按社区 Marvis-proxy 的实测）；上下文 1M 取自腾讯云 TokenHub Hy4 说明
+- 能力：识图 / 工具 / reasoning（按实测）；上下文 1M 取自腾讯云 TokenHub Hy4 说明
 - README「模型命名」表补一行；`docs/install.md` 模型节选更新为当前 21 个槽位
 
 ## 0.3.4 — 2026-12-18
@@ -1970,7 +2014,7 @@ if not openid:
 
 ## 0.2.74 — 2026-12-07
 
-### 归一挪到「最终 payload」处（借鉴 zuanyhuan-sudo/magpie-marvis-fix）
+### 归一挪到「最终 payload」处
 
 原来 `requestIdentity()` 自己解析 `init.body`（**原始**请求体）再归一，主流程后面还会
 再解析一次。改成由调用方把**最终要发的 body** 传进来：

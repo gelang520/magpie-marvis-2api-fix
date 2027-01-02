@@ -1,6 +1,6 @@
 {
   "name": "magpie-marvis-2api",
-  "version": "0.5.11-fix7",
+  "version": "0.6.1-fix8",
   "description": "magpie / OpenCode provider plugin for Tencent Marvis: its DeepSeek V4 Pro/Flash, Claude Opus/Sonnet 4.6, GPT-5.4, Hy3 and HY Vision models through the Marvis model gateway — no API key to paste, sign in with QQ or WeChat.",
   "type": "module",
   "main": "./index.mjs",
@@ -10,7 +10,6 @@
     "src",
     "page",
     "DEPLOY-WITH-AI.md",
-    "panel",
     "README.md",
     "AGENTS.md",
     "CHECKLIST.md",
@@ -64,19 +63,9 @@
     },
     "name": "腾讯 Marvis TENCENT",
     "options": {
-      "提示词首行替换": "你是一个AI助手，负责理解用户的需求，给出准确、简洁、可执行的回答。"
-    },
-    "panels": [
-      {
-        "slot": "provider",
-        "title": "首行文本 First line text",
-        "titles": {
-          "zh": "首行文本",
-          "en": "First line text"
-        },
-        "file": "panel/first-line.html"
-      }
-    ]
+      "endpointMode": "auto",
+      "固定QIMEI36": ""
+    }
   },
   "scripts": {
     "test": "node --test",
@@ -94,7 +83,7 @@
   },
   "homepage": "https://github.com/gelang520/magpie-marvis-2api-fix#readme",
   "optionsExample": {
-    "_说明": "首行改写：把 system/developer 消息的第一行换成「提示词首行替换」里的文本。默认在首行命中黑名单或 403 后兜底改写；卡片上打开 first_line_always 后每个请求都改写。示例句不含任何 agent 产品名。",
-    "提示词首行替换": "你是一个AI助手，负责理解用户的需求，给出准确、简洁、可执行的回答。"
+    "endpointMode": "auto",
+    "固定QIMEI36": ""
   }
 }
